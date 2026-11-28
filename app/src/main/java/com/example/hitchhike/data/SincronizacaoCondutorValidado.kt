@@ -79,7 +79,9 @@ class SincronizacaoCondutorValidado(
                     papelAtivo = papel,
                     solicitacaoStatus = pedido?.status,
                     motivoRecusa = pedido?.motivoRecusa,
-                    atualizarSolicitacao = atualizarSolicitacao
+                    atualizarSolicitacao = atualizarSolicitacao,
+                    tipoHabilitacao = perfil["cnhTipoHabilitacao"],
+                    categoriaCnh = perfil["cnhCategoria"]
                 )
                 onAtualizado()
             } finally {

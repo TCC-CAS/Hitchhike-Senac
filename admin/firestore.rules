@@ -22,10 +22,17 @@ service cloud.firestore {
       let perfil = get(/databases/$(database)/documents/usuarios/$(uid)).data;
       return perfil.status == 'ATIVO'
         && perfil.condutorValidado == true
+        && perfil.get('cnhTipoHabilitacao', '') == 'DEFINITIVA'
+        && perfil.get('cnhCategoria', '') == 'B'
         && perfil.papelAtivo == 'MOTORISTA'
         && perfil.get('cnhRevisaoNecessaria', false) == false
         && perfil.get('cnhValidadeFimMs', 0) is int
         && perfil.get('cnhValidadeFimMs', 0) >= request.time.toMillis();
+    }
+
+    function camposExatos(campos) {
+      let chaves = request.resource.data.keys();
+      return chaves.hasAll(campos) && chaves.hasOnly(campos);
     }
 
     // 1. Coleções estritamente administrativas / servidor: NENHUM cliente mobile pode ler ou gravar.
@@ -55,7 +62,7 @@ service cloud.firestore {
 
       allow create: if emailInstitucionalVerificado()
         && request.auth.uid == uid
-        && request.resource.data.keys().hasOnly([
+        && camposExatos([
           'nome', 'curso', 'instituicao', 'email',
           'papelAtivo', 'status', 'condutorValidado'
         ])
@@ -83,6 +90,8 @@ service cloud.firestore {
             request.resource.data.papelAtivo == 'MOTORISTA'
             && resource.data.status == 'ATIVO'
             && resource.data.condutorValidado == true
+            && resource.data.get('cnhTipoHabilitacao', '') == 'DEFINITIVA'
+            && resource.data.get('cnhCategoria', '') == 'B'
             && resource.data.get('cnhRevisaoNecessaria', false) == false
             && resource.data.get('cnhValidadeFimMs', 0) is int
             && resource.data.get('cnhValidadeFimMs', 0) >= request.time.toMillis()
@@ -92,11 +101,12 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 3. Solicitações de motoristas (contém placa, modelo e cor do veículo):
-    // leitura apenas do próprio motorista titular; passageiros aceitos recebem o veículo
+    // 3. Solicitações de motoristas: o backend cria e atualiza o pedido no envio da CNH.
+    // O app consulta apenas o próprio pedido. Passageiros aceitos recebem os dados do veículo
     // exclusivamente pelo endpoint autenticado /api/caronas/{id}/situacao do backend.
     match /solicitacoes_motoristas/{uid} {
-      allow read: if emailInstitucionalVerificado() && request.auth.uid == uid;
+      allow get: if emailInstitucionalVerificado() && request.auth.uid == uid;
+      allow list: if false;
       allow write: if false;
     }
 
@@ -104,13 +114,33 @@ service cloud.firestore {
     // Leitura exige usuario institucional com perfil ativo.
     // Atualizacoes de vagas e ciclo de vida sao exclusivas do backend.
     match /caronas/{caronaId} {
+      function camposCaronaValidos() {
+        let obrigatorios = [
+          'id', 'motoristaUid', 'origem', 'destino', 'dataHoraSaida',
+          'vagasTotais', 'vagasDisponiveis', 'valor', 'status'
+        ];
+        let chaves = request.resource.data.keys();
+        return chaves.hasAll(obrigatorios) && chaves.hasOnly(obrigatorios.concat(['paradas']));
+      }
+
+      function paradaValida(parada) {
+        return parada is string && parada.size() >= 1 && parada.size() <= 150;
+      }
+
+      function paradasValidas(paradas) {
+        return paradas == null || (
+          paradas is list && paradas.size() <= 3
+          && (paradas.size() < 1 || paradaValida(paradas[0]))
+          && (paradas.size() < 2 || paradaValida(paradas[1]))
+          && (paradas.size() < 3 || paradaValida(paradas[2]))
+        );
+      }
+
       allow read: if emailInstitucionalVerificado() && usuarioAtivo(request.auth.uid);
 
       allow create: if emailInstitucionalVerificado()
-        && request.resource.data.keys().hasOnly([
-          'id', 'motoristaUid', 'origem', 'destino', 'dataHoraSaida',
-          'vagasTotais', 'vagasDisponiveis', 'valor', 'status', 'paradas'
-        ])
+        && camposCaronaValidos()
+        && paradasValidas(request.resource.data.get('paradas', null))
         && request.resource.data.id == caronaId
         && request.resource.data.motoristaUid == request.auth.uid
         && request.resource.data.status == 'ABERTA'
@@ -140,23 +170,37 @@ service cloud.firestore {
     // Criacao exige perfil ativo e ID deterministico.
     // Aceite, recusa e demais atualizacoes sao exclusivos do backend.
     match /solicitacoes_caronas/{solicitacaoId} {
-      allow read: if emailInstitucionalVerificado()
-        && (resource == null
-            || resource.data.passageiroUid == request.auth.uid
-            || resource.data.motoristaUid == request.auth.uid);
+      function participanteDoPedido() {
+        return resource.data.passageiroUid == request.auth.uid
+          || resource.data.motoristaUid == request.auth.uid;
+      }
+
+      // A transação de criação do Android consulta primeiro o próprio ID determinístico.
+      function idDoPassageiro() {
+        let sufixo = '_' + request.auth.uid;
+        let tamanho = solicitacaoId.size();
+        return tamanho > sufixo.size() && solicitacaoId[(tamanho - sufixo.size()):tamanho] == sufixo;
+      }
+
+      allow get: if emailInstitucionalVerificado()
+        && (resource == null ? idDoPassageiro() : participanteDoPedido());
+
+      allow list: if emailInstitucionalVerificado() && participanteDoPedido();
 
       allow create: if emailInstitucionalVerificado()
-        && request.resource.data.keys().hasOnly([
+        && camposExatos([
           'id', 'caronaId', 'motoristaUid', 'passageiroUid', 'status', 'criadoEm'
         ])
         && request.resource.data.id == solicitacaoId
         && request.resource.data.caronaId is string
+        && request.resource.data.motoristaUid is string
         && solicitacaoId == request.resource.data.caronaId + '_' + request.auth.uid
         && !exists(/databases/$(database)/documents/solicitacoes_caronas/$(solicitacaoId))
         && usuarioAtivo(request.auth.uid)
         && request.resource.data.passageiroUid == request.auth.uid
         && request.resource.data.motoristaUid != request.auth.uid
         && request.resource.data.status == 'PENDENTE'
+        && request.resource.data.criadoEm == request.time
         && exists(/databases/$(database)/documents/caronas/$(request.resource.data.caronaId))
         && get(/databases/$(database)/documents/caronas/$(request.resource.data.caronaId)).data.motoristaUid == request.resource.data.motoristaUid
         && get(/databases/$(database)/documents/caronas/$(request.resource.data.caronaId)).data.status == 'ABERTA'

@@ -36,14 +36,14 @@ Quando o motorista envia o PDF pelo aplicativo Android Kotlin:
    ```bash
    node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
    ```
-3. **Antes de ativar em ambiente real, proteja as coleções `cnh_admin` e `cnh_eventos` nas regras do Firestore**: clientes do app não podem ler/gravar essas coleções. Somente o backend Firebase Admin, com IAM restrito, deve acessá-las. As permissões de `usuarios` também devem impedir o próprio usuário de alterar `condutorValidado`, `papelAtivo`, `cnhValidade`, `cnhValidadeFimMs` e `cnhRevisaoNecessaria`. Um `allow` amplo sobreposto invalida um `deny`; revise as regras completas do projeto.
+3. **Antes de ativar em ambiente real, proteja as coleções `cnh_admin` e `cnh_eventos` nas regras do Firestore**. O acesso a essas coleções e a gravação dos campos administrativos em `usuarios`, como `condutorValidado`, `cnhCategoria`, `cnhTipoHabilitacao`, `cnhValidade`, `cnhValidadeFimMs` e `cnhRevisaoNecessaria`, são exclusivos do backend Firebase Admin. A troca de papel para `MOTORISTA` exige elegibilidade no perfil.
 4. Execute `npm start`, entre no painel administrativo e abra **Motoristas → Conferir CNH / OCR** na solicitação desejada.
 5. Caso o motorista tenha enviado o PDF pelo aplicativo Android Kotlin:
-   - A lista exibe o indicador **CNH recebida (PDF)**.
-   - No modal de conferência, utilize **Abrir CNH enviada pelo motorista** para inspecionar o PDF completo e **Executar OCR no PDF armazenado** para preencher sugestões editáveis de nome, categoria e validade.
+   - A lista exibe a situação documental e os dados do PDF recebido.
+   - No modal de conferência, abra o PDF para inspecionar o documento completo. O OCR sugere nome, categoria e validade. Selecione a categoria após conferir o documento.
    - O envio manual de arquivo PDF no formulário continua disponível apenas para documentos recebidos pelo atendimento (lidos em memória, sem armazenamento).
-6. Compare o documento com o cadastro e confira o QR pelo aplicativo oficial Vio no celular. Marque as duas confirmações **após realizar as verificações** e registre o parecer. Não há integração automática com o Vio.
-7. Salve a conferência. Depois use **Aprovar** na solicitação ou **Aprovar após conferência**. Sem as duas confirmações, validade vigente, categoria compatível (`B`, `AB`, `C`, `AC`, `D`, `AD`, `E` ou `AE`) e vínculo com a versão atual do PDF, o servidor recusa a aprovação.
+6. Compare o documento com o cadastro e confira o QR no aplicativo oficial Vio. A omissão de nomes intermediários com o mesmo primeiro e último nome gera um alerta amarelo de possível abreviação. Tanto essa situação quanto uma divergência de identidade exigem confirmação manual específica. Registre o parecer após as verificações.
+7. Salve a conferência e tome a decisão de aprovação separadamente. A aprovação exige CNH definitiva vigente, exclusivamente de categoria `B`, confirmada no documento com o QR conferido no Vio e vinculada à versão atual do PDF. O painel mostra **Conferência concluída** e mantém a pré-análise disponível para consulta.
 
 ## Revisão, renovação e vínculo com a versão do PDF
 
@@ -51,7 +51,7 @@ Quando o motorista envia o PDF pelo aplicativo Android Kotlin:
 - **Revogação automática ao substituir ou revisar:** Enviar um novo PDF pelo aplicativo ou salvar uma nova conferência retira `condutorValidado` (`false`), marca `cnhRevisaoNecessaria: true`, retorna `solicitacoes_motoristas/{uid}.status` para `PENDENTE` e passa `papelAtivo` de `MOTORISTA` para `PASSAGEIRO`. Só uma nova decisão explícita de aprovação restaura o acesso.
 - **Fuso horário e fim do dia (`cnhValidadeFimMs`):** Datas seguem `America/Sao_Paulo`. A validade é considerada vigente até o último milissegundo do dia informado (`23:59:59.999` no fuso de São Paulo, gravado em `cnhValidadeFimMs` e `cnhValidade`).
 - **Controle automático e reconciliação:** Na inicialização e a cada hora com o servidor ligado, o processo percorre todas as conferências em páginas de 100, retira em transação o acesso de CNHs vencidas e reconcilia o diretório `data/cnh_pdfs/` removendo eventuais arquivos antigos não referenciados pelo Firestore.
-- **Verificação no aplicativo Android Kotlin e nas regras do Firestore:** O aplicativo Android Kotlin e as regras do Firestore devem conferir `condutorValidado`, `status`, `cnhRevisaoNecessaria`, `cnhValidade` / `cnhValidadeFimMs` e a data atual **em cada operação de oferecer ou confirmar carona**, garantindo o bloqueio mesmo quando o servidor administrativo estiver desligado.
+- **Verificação de elegibilidade:** Backend, Android e regras do Firestore exigem CNH definitiva vigente e `cnhCategoria: 'B'` no perfil para atuar como motorista. Perfis antigos sem categoria confirmada podem ser regularizados individualmente no painel. O acesso como passageiro permanece disponível.
 
 ## Política de retenção e exclusão de documentos
 
@@ -78,7 +78,7 @@ Quando o motorista envia o PDF pelo aplicativo Android Kotlin:
 - `GET /api/cnh/{uid}/arquivo`: abre o PDF enviado pelo motorista (`Cache-Control: no-store`), com registro na auditoria.
 - `POST /api/cnh/{uid}/ocr`: executa o OCR sobre o PDF armazenado do motorista e devolve sugestões acompanhadas de `pdfSha256` e `pdfVersao`.
 - `POST /api/cnh/{uid}/arquivo/excluir`: `{ "motivo": "..." }` exclui o PDF armazenado conforme política de retenção e registra na auditoria.
-- `POST /api/cnh/{uid}`: `{ "nome": "...", "categoria": "B", "validade": "2030-11-18", "documentoConferido": true, "qrConferidoVio": true, "observacao": "...", "pdfSha256": "...", "pdfVersao": 1 }`. Salva em transação, vincula ao PDF analisado e não concede acesso.
+- `POST /api/cnh/{uid}` recebe `{ "nome": "...", "categoria": "B", "tipoHabilitacao": "DEFINITIVA", "validade": "2030-11-18", "documentoConferido": true, "qrConferidoVio": true, "observacao": "...", "pdfSha256": "...", "pdfVersao": 1 }`. Se houver possível abreviação ou divergência, a conferência exige `divergenciaIdentidadeConfirmada: true` após a verificação manual. O acesso depende da decisão de aprovação posterior.
 - `POST /api/solicitacoes-motoristas/{uid}/decisao`: exige conferência apta e vinculada ao PDF atual para aprovar.
 
 ## Fontes e testes

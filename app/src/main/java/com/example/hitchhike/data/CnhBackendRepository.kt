@@ -22,6 +22,8 @@ data class ResultadoEnvioCnh(
 data class StatusCnhRemoto(
     val solicitacaoStatus: String?,
     val motivoRecusa: String?,
+    val tipoHabilitacao: String? = null,
+    val categoriaCnh: String? = null,
     val documentoRecebido: Boolean,
     val arquivoPresente: Boolean,
     val versaoDocumento: Int?,
@@ -69,8 +71,8 @@ class CnhBackendRepository(
             .put("cor", cor.trim())
             .toString()
 
-        val (codigo, json) = requisitar("POST", "/api/motoristas/cnh", corpo, timeoutLeituraMs = 65_000)
-        verificarCodigo(codigo, json)
+        val (codigo, json, bruto) = requisitar("POST", "/api/motoristas/cnh", corpo, timeoutLeituraMs = 65_000)
+        verificarCodigo(codigo, json, bruto)
 
         ResultadoEnvioCnh(
             statusSolicitacao = json.optString("status", "PENDENTE"),
@@ -82,13 +84,15 @@ class CnhBackendRepository(
     }
 
     suspend fun consultarStatus(): Result<StatusCnhRemoto> = executar {
-        val (codigo, json) = requisitar("GET", "/api/motoristas/cnh/status", null)
-        verificarCodigo(codigo, json)
+        val (codigo, json, bruto) = requisitar("GET", "/api/motoristas/cnh/status", null)
+        verificarCodigo(codigo, json, bruto)
 
         val doc = json.optJSONObject("documento") ?: JSONObject()
         val conf = json.optJSONObject("conferencia") ?: JSONObject()
         val solicitacao = if (json.isNull("solicitacao")) null else json.optString("solicitacao").takeIf { it.isNotBlank() }
         val motivoRecusa = if (json.isNull("motivoRecusa")) null else json.optString("motivoRecusa").takeIf { it.isNotBlank() }
+        val tipoHabilitacao = if (json.isNull("tipoHabilitacao")) null else json.optString("tipoHabilitacao").takeIf { it.isNotBlank() }
+        val categoria = if (json.isNull("categoria")) null else json.optString("categoria").takeIf { it.isNotBlank() }
         val validade = if (conf.isNull("validade")) null else conf.optString("validade").takeIf { it.isNotBlank() }
         val dias = if (conf.has("dias") && !conf.isNull("dias")) conf.optInt("dias") else null
         val versao = if (doc.has("versao") && !doc.isNull("versao")) doc.optInt("versao") else null
@@ -98,6 +102,8 @@ class CnhBackendRepository(
         StatusCnhRemoto(
             solicitacaoStatus = solicitacao,
             motivoRecusa = motivoRecusa,
+            tipoHabilitacao = tipoHabilitacao,
+            categoriaCnh = categoria,
             documentoRecebido = doc.optBoolean("recebido", false),
             arquivoPresente = doc.optBoolean("arquivoPresente", false),
             versaoDocumento = versao,
@@ -112,8 +118,8 @@ class CnhBackendRepository(
     }
 
     suspend fun excluirArquivo(): Result<Unit> = executar {
-        val (codigo, json) = requisitar("DELETE", "/api/motoristas/cnh/arquivo", null)
-        verificarCodigo(codigo, json)
+        val (codigo, json, bruto) = requisitar("DELETE", "/api/motoristas/cnh/arquivo", null)
+        verificarCodigo(codigo, json, bruto)
     }
 
     private suspend fun <T> executar(bloco: suspend () -> T): Result<T> =
@@ -137,13 +143,25 @@ class CnhBackendRepository(
             )
         }
 
-    private fun verificarCodigo(codigo: Int, json: JSONObject) {
+    private fun verificarCodigo(codigo: Int, json: JSONObject, textoBruto: String = "") {
         if (codigo in 200..299) return
-        val msg = json.optString("error")
+        val msg = json.optString("error").trim()
+        val ngrokOffline = textoBruto.contains("ERR_NGROK", ignoreCase = true) ||
+            (codigo in listOf(404, 502, 503) && msg.isEmpty() && textoBruto.contains("ngrok", ignoreCase = true))
+        if (ngrokOffline) {
+            throw CnhBackendException(
+                FalhaCnhBackend.REDE,
+                "O túnel do servidor (ngrok) está offline ou mudou de endereço. Verifique se o backend e o túnel estão ativos."
+            )
+        }
         throw when (codigo) {
             401, 403 -> CnhBackendException(
                 FalhaCnhBackend.NAO_AUTENTICADO,
                 msg.ifBlank { "Sessão inválida ou e-mail institucional não verificado." }
+            )
+            408 -> CnhBackendException(
+                FalhaCnhBackend.REDE,
+                msg.ifBlank { "Tempo esgotado durante o envio do PDF. Verifique sua conexão e tente novamente." }
             )
             429 -> CnhBackendException(
                 FalhaCnhBackend.LIMITE_EXCEDIDO,
@@ -151,11 +169,17 @@ class CnhBackendRepository(
             )
             400, 404, 409, 413, 415, 422 -> CnhBackendException(
                 FalhaCnhBackend.PDF_INVALIDO,
-                msg.ifBlank { "O documento PDF não pôde ser aceito. Envie o PDF original da CNH Digital (1 página, até 5 MB, com QR Code legível)." }
+                msg.ifBlank {
+                    if (codigo == 404) {
+                        "Rota de validação de CNH não encontrada no servidor (HTTP 404). Verifique o endereço configurado em hitchhike.pagamentosBaseUrl."
+                    } else {
+                        "O documento PDF não pôde ser aceito (HTTP $codigo). Envie o PDF original da CNH Digital (1 página, até 5 MB, com QR Code legível)."
+                    }
+                }
             )
             else -> CnhBackendException(
                 FalhaCnhBackend.INDISPONIVEL,
-                msg.ifBlank { "Servidor de validação de CNH indisponível." }
+                msg.ifBlank { "Servidor de validação de CNH indisponível (HTTP $codigo)." }
             )
         }
     }
@@ -181,7 +205,7 @@ class CnhBackendRepository(
         caminho: String,
         corpo: String?,
         timeoutLeituraMs: Int = 30_000
-    ): Pair<Int, JSONObject> {
+    ): Triple<Int, JSONObject, String> {
         val base = baseUrl.trim().trimEnd('/')
         if (base.isEmpty()) {
             throw CnhBackendException(
@@ -198,6 +222,8 @@ class CnhBackendRepository(
                 conexao.readTimeout = timeoutLeituraMs
                 conexao.setRequestProperty("Authorization", "Bearer $token")
                 conexao.setRequestProperty("Accept", "application/json")
+                // Evita página intermediária HTML de aviso em túneis ngrok gratuitos durante testes em dispositivos físicos
+                conexao.setRequestProperty("ngrok-skip-browser-warning", "true")
                 if (corpo != null) {
                     conexao.doOutput = true
                     conexao.setRequestProperty("Content-Type", "application/json")
@@ -211,7 +237,7 @@ class CnhBackendRepository(
                 } catch (e: Exception) {
                     JSONObject()
                 }
-                codigo to json
+                Triple(codigo, json, texto.take(500))
             } finally {
                 conexao.disconnect()
             }

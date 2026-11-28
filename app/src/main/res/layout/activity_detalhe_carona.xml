@@ -521,6 +521,22 @@
                     android:visibility="gone" />
 
                 <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnDenunciar"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/denuncia_acao"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:id="@+id/listaFinanceira"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="vertical"
+                    android:visibility="gone" />
+
+                <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnCancelar"
                     style="@style/Widget.Hitchhike.Button.Text"
                     android:layout_width="match_parent"

@@ -21,7 +21,8 @@ class AvaliacaoFirestoreRepository(
         avaliadoUid: String,
         nota: Int,
         onSuccess: (Boolean) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        comentario: String = ""
     ) {
         if (uidAutenticado(onError) == null) return
         if (nota !in 1..5) {
@@ -29,7 +30,7 @@ class AvaliacaoFirestoreRepository(
             return
         }
         scope.launch {
-            backend.avaliar(caronaId, avaliadoUid, nota).fold(
+            backend.avaliar(caronaId, avaliadoUid, nota, comentario).fold(
                 onSuccess = { revelada -> onSuccess(revelada) },
                 onFailure = { erro ->
                     onError(erro.message ?: "A avaliação não foi autorizada.")

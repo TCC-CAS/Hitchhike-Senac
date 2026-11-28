@@ -4,7 +4,6 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
-import android.widget.ArrayAdapter
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
@@ -33,16 +32,6 @@ class BuscarCaronaActivity : AppCompatActivity() {
         binding = ActivityBuscarCaronaBinding.inflate(layoutInflater)
         setContentView(binding.root)
         binding.rootBuscar.applySystemInsets()
-
-        val origens = resources.getStringArray(R.array.origens_campus)
-
-        binding.etOrigem.setAdapter(
-            ArrayAdapter(
-                this,
-                android.R.layout.simple_list_item_1,
-                origens
-            )
-        )
 
         configurarBotaoVoltar(binding.btnVoltar)
 

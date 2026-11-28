@@ -271,6 +271,9 @@ class LoginActivity : AppCompatActivity() {
             setText(nomeSugerido.trim())
         }
         container.addView(etNome)
+        container.addView(TextView(this).apply {
+            text = getString(R.string.cadastro_nome_orientacao)
+        })
 
         val cursos = resources.getStringArray(R.array.cursos_senac)
         val etCurso = AutoCompleteTextView(this).apply {
@@ -448,7 +451,9 @@ class LoginActivity : AppCompatActivity() {
                     papelAtivo = perfil["papel"],
                     solicitacaoStatus = pedido?.status,
                     motivoRecusa = pedido?.motivoRecusa,
-                    atualizarSolicitacao = atualizarSolicitacao
+                    atualizarSolicitacao = atualizarSolicitacao,
+                    tipoHabilitacao = perfil["cnhTipoHabilitacao"],
+                    categoriaCnh = perfil["cnhCategoria"]
                 )
 
                 if (FirebaseAuth.getInstance().currentUser?.uid != uid) {

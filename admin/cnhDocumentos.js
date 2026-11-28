@@ -10,7 +10,7 @@
 import { FieldPath } from 'firebase-admin/firestore';
 import { banco as bancoPadrao } from './firebaseMotoristas.js';
 import { armazenamentoPadrao, sha256Hex } from './cnhStorage.js';
-import { avaliarRegistroCnh, conferenciaVinculada, construirPreAnalise, hojeSP, preAnaliseVinculada } from './cnh.js';
+import { avaliarRegistroCnh, conferenciaVinculada, construirPreAnalise, hojeSP, normalizarTipoHabilitacao, preAnaliseVinculada } from './cnh.js';
 import { lerCnhBuffer } from './ocr.js';
 
 const erro = (status, mensagem) => Object.assign(new Error(mensagem), { status });
@@ -127,15 +127,15 @@ export function criarServicoDocumentos(deps = {}) {
             checklist: [],
             revisaoHumanaObrigatoria: true
           };
-          // Documento novo: invalida pré-análises e conferências anteriores (vínculo por hash + versão).
-          tx.set(r.cnh, { ...registro, documento, preAnalise: preAnaliseInicial });
+          // Documento novo: invalida pré-análises e conferências anteriores (vínculo por hash + versão) e exige nova confirmação de tipo.
+          tx.set(r.cnh, { ...registro, tipoHabilitacao: 'NAO_IDENTIFICADA', documento, preAnalise: preAnaliseInicial });
           if (solicitacao) {
             tx.update(r.pedido, { status: 'PENDENTE', cnhPdfRecebido: true, cnhPdfAtualizadoEm: iso, motivoRecusa: null, ...(dadosVeiculo || {}) });
           } else {
             tx.set(r.pedido, { motoristaUid: uid, ...dadosVeiculo, status: 'PENDENTE', criadoEm: instante, cnhPdfRecebido: true, cnhPdfAtualizadoEm: iso, motivoRecusa: null });
           }
           // Retira a aprovação anterior e o papel de motorista até nova conferência e decisão.
-          tx.update(r.usuario, { condutorValidado: false, cnhRevisaoNecessaria: true, ...(perfil.papelAtivo === 'MOTORISTA' ? { papelAtivo: 'PASSAGEIRO' } : {}) });
+          tx.update(r.usuario, { condutorValidado: false, cnhRevisaoNecessaria: true, cnhTipoHabilitacao: 'NAO_IDENTIFICADA', cnhCategoria: null, ...(perfil.papelAtivo === 'MOTORISTA' ? { papelAtivo: 'PASSAGEIRO' } : {}) });
           tx.set(db.collection('cnh_eventos').doc(), { uid, acao: registro.documento ? 'documento substituído pelo titular' : 'documento enviado pelo titular', administrador: 'titular', versao, criadoEm: iso });
           return { versao, recebidoEm: iso, aprovacaoRetirada: perfil.condutorValidado === true, substituiu: Boolean(registro.documento) };
         });
@@ -311,6 +311,7 @@ export function criarServicoDocumentos(deps = {}) {
       if (!a.documentoDivergente) conferencia = { situacao: a.situacao, validade: cnh.validade, dias: a.dias };
     }
     const statusSolicitacao = pedido ? normalizarStatusSolicitacao(pedido.status) : null;
+    const tipoHabilitacao = cnh ? normalizarTipoHabilitacao(cnh.tipoHabilitacao) : normalizarTipoHabilitacao(usuario?.cnhTipoHabilitacao);
     const motivoRecusa = statusSolicitacao === 'RECUSADA'
       ? (typeof pedido?.motivoRecusa === 'string' && pedido.motivoRecusa.trim()
           ? pedido.motivoRecusa.trim().slice(0, 500)
@@ -321,6 +322,8 @@ export function criarServicoDocumentos(deps = {}) {
     return {
       solicitacao: statusSolicitacao,
       motivoRecusa,
+      tipoHabilitacao,
+      categoria: usuario?.cnhCategoria ?? null,
       documento: resumoDocumento(cnh?.documento),
       conferencia,
       condutorValidado: usuario?.condutorValidado === true,

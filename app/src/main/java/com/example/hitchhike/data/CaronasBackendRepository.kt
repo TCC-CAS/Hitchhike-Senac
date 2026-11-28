@@ -54,9 +54,10 @@ class CaronasBackendRepository(
             verificarCodigo(codigo, json)
         }
 
-    suspend fun cancelar(caronaId: String): Result<Unit> =
+    suspend fun cancelar(caronaId: String, motivo: String): Result<Unit> =
         executar {
-            val (codigo, json) = requisitar("POST", "/api/caronas/${enc(caronaId)}/cancelar", "{}")
+            val corpo = JSONObject().put("motivo", motivo).toString()
+            val (codigo, json) = requisitar("POST", "/api/caronas/${enc(caronaId)}/cancelar", corpo)
             verificarCodigo(codigo, json)
         }
 
@@ -108,12 +109,13 @@ class CaronasBackendRepository(
             CaronasParser.participantes(paraMapa(json))
         }
 
-    suspend fun avaliar(caronaId: String, avaliadoUid: String, nota: Int): Result<Boolean> =
+    suspend fun avaliar(caronaId: String, avaliadoUid: String, nota: Int, comentario: String = ""): Result<Boolean> =
         executar {
             val corpo = JSONObject()
                 .put("caronaId", caronaId)
                 .put("avaliadoUid", avaliadoUid)
                 .put("nota", nota)
+                .put("comentario", comentario)
                 .toString()
             val (codigo, json) = requisitar("POST", "/api/avaliacoes", corpo)
             verificarCodigo(codigo, json)
@@ -135,6 +137,28 @@ class CaronasBackendRepository(
             val (codigo, json) = requisitar("GET", "/api/reputacao/minha", null)
             verificarCodigo(codigo, json)
             CaronasParser.minhaReputacao(paraMapa(json))
+        }
+
+    suspend fun avaliacoesPublicadas(uid: String = "minha"): Result<List<AvaliacaoPublicada>> =
+        executar {
+            val (codigo, json) = requisitar("GET", "/api/reputacao/${enc(uid)}/avaliacoes", null)
+            verificarCodigo(codigo, json)
+            CaronasParser.avaliacoesPublicadas(paraMapa(json))
+        }
+
+    suspend fun denunciar(caronaId: String, alvoUid: String, categoria: String, descricao: String): Result<Unit> =
+        executar {
+            val corpo = JSONObject().put("denunciadoUid", alvoUid).put("categoria", categoria).put("descricao", descricao)
+            val (codigo, json) = requisitar("POST", "/api/caronas/${enc(caronaId)}/denuncias", corpo.toString())
+            verificarCodigo(codigo, json)
+        }
+
+    suspend fun removerReservaNaoPaga(caronaId: String, passageiroUid: String): Result<Unit> =
+        executar {
+            val (codigo, json) = requisitar(
+                "POST", "/api/caronas/${enc(caronaId)}/solicitacoes/${enc(passageiroUid)}/remover-nao-paga", "{}"
+            )
+            verificarCodigo(codigo, json)
         }
 
     private fun enc(valor: String): String = URLEncoder.encode(valor, "UTF-8")

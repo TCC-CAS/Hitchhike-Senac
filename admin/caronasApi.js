@@ -3,12 +3,16 @@
 // com transações no Firestore e relógio do servidor. Contrato: docs/CARONAS_API.md.
 import { getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { obterFirestore } from './firebaseMotoristas.js';
+import { tratarPagamentos } from './pagamentos.js';
+import { agendarReembolso, motivoEncerramento, reembolsoPublico } from './reembolsos.js';
+import { criarServicoDenuncias, reservaElegivelParaDenuncia, textoPrivado } from './denuncias.js';
 import {
-  JANELA_CONFIRMACAO_MS, JANELA_INICIO_ANTES_MS, abreviarNome, avaliacaoRevelada, bloqueioFinanceiro,
+  JANELA_CONFIRMACAO_MS, JANELA_INICIO_ANTES_MS, abreviarNome, avaliacaoRevelada,
   calcularReputacao, dentroDoPrazoDeAvaliar, exibicaoDeCarona, iso, liberaEmMs, millis, motoristaApto,
-  notaValida, passageiroElegivel, EXPIRA_APOS_SAIDA_MS, EXPIRA_EM_ANDAMENTO_MS
+  notaValida, passageiroElegivel, EXPIRA_APOS_SAIDA_MS, caronaAceitaPagamento,
+  caronaPrazoDeInicioEncerrado, pagamentoQueBloqueiaCheckout, preferenciaSemCobranca, statusPagamentoExibicao
 } from './caronasCiclo.js';
 
 const ID_SEGURO = /^[A-Za-z0-9_-]{1,128}$/;
@@ -53,10 +57,13 @@ export function criarServicoCaronas(deps = {}) {
     firestore: () => obterFirestore(),
     agoraMs: () => Date.now(),
     serverTimestamp: () => FieldValue.serverTimestamp(),
+    programarCheckout: (p, fim) => tratarPagamentos.programarCheckout(p, fim),
+    conferirCheckoutSemCobranca: p => tratarPagamentos.conferirCheckoutSemCobranca(p),
     ...deps
   };
   const db = () => d.firestore() || falhar(503, 'INDISPONIVEL', 'Integração com o Firebase indisponível.');
   const col = nome => db().collection(nome);
+  const denuncias = criarServicoDenuncias({ banco: db, agoraMs: d.agoraMs });
   const solicitacaoId = (caronaId, passageiroUid) => `${caronaId}_${passageiroUid}`;
   const avaliacaoId = (caronaId, avaliador, avaliado) => `${caronaId}_${avaliador}_${avaliado}`;
 
@@ -140,16 +147,16 @@ export function criarServicoCaronas(deps = {}) {
 
   async function iniciar(uid, caronaId) {
     exigirId(caronaId, 'identificador da carona');
-    return db().runTransaction(async tx => {
+    const iniciarOuPreparar = () => db().runTransaction(async tx => {
       const agora = d.agoraMs();
       const carona = await carregarCarona(tx, caronaId);
       const pedidos = await tx.get(col('solicitacoes_caronas').where('caronaId', '==', caronaId));
       exigirMotoristaDono(carona, uid);
       const estado = exibicaoDeCarona(carona.dados, agora);
-      if (carona.dados.status !== 'ABERTA' && carona.dados.status !== 'LOTADA') {
+      if (estado === 'EM_ANDAMENTO' || (carona.dados.status !== 'ABERTA' && carona.dados.status !== 'LOTADA')) {
         falhar(409, 'TRANSICAO_INVALIDA', MENSAGEM_ESTADO[estado] || 'A viagem não pode ser iniciada neste estado.');
       }
-      if (estado === 'EXPIRADA') falhar(409, 'CARONA_VENCIDA', MENSAGEM_ESTADO.EXPIRADA);
+      if (caronaPrazoDeInicioEncerrado(carona.dados, agora)) falhar(409, 'CARONA_VENCIDA', 'A tolerância de 15 minutos para iniciar a carona encerrou.');
       const saida = millis(carona.dados.dataHoraSaida);
       if (agora < saida - JANELA_INICIO_ANTES_MS) {
         falhar(409, 'FORA_DA_JANELA', 'A viagem só pode ser iniciada a partir de 30 minutos antes do horário previsto.');
@@ -163,7 +170,17 @@ export function criarServicoCaronas(deps = {}) {
       }
       if (ativos < 1) falhar(409, 'SEM_PASSAGEIROS', 'É preciso ao menos um passageiro aceito e ativo para iniciar a viagem.');
       await exigirMotoristaApto(tx, uid, agora);
-      tx.update(carona.ref, { status: 'EM_ANDAMENTO', iniciadaEm: d.serverTimestamp(), atualizadoEm: d.serverTimestamp() });
+      const pagamentos = await pagamentosDaCarona(tx, caronaId);
+      if (carona.dados.valor > 0 && aceitos.some(s => !pagamentoConfirmado(pagamentosDaReserva(pagamentos, caronaId, s.data())))) {
+        falhar(409, 'PAGAMENTO_PENDENTE', 'Confirme os pagamentos dos participantes ou resolva as reservas não pagas.');
+      }
+      const checkouts = pagamentos.filter(p => checkoutAindaAtivo(p, agora));
+      if (checkouts.length) {
+        // Bloqueia novas reservas entre a atualização no provedor e o início efetivo.
+        if (carona.dados.encerrandoCheckouts !== true) tx.update(carona.ref, { encerrandoCheckouts: true });
+        return { checkouts, agora };
+      }
+      tx.update(carona.ref, { status: 'EM_ANDAMENTO', encerrandoCheckouts: false, iniciadaEm: d.serverTimestamp(), atualizadoEm: d.serverTimestamp() });
       for (const p of docs) {
         if ((p.data() || {}).status === 'PENDENTE') {
           tx.update(p.ref, { status: 'CANCELADA', statusAnterior: 'PENDENTE', motivoEncerramento: 'VIAGEM_INICIADA', canceladaEm: d.serverTimestamp() });
@@ -171,6 +188,15 @@ export function criarServicoCaronas(deps = {}) {
       }
       return { status: 'EM_ANDAMENTO', passageirosAceitos: ativos };
     });
+    const primeiro = await iniciarOuPreparar();
+    if (!primeiro.checkouts) return primeiro;
+    const encerrados = await Promise.allSettled(primeiro.checkouts.map(p => d.programarCheckout(p, primeiro.agora)));
+    if (encerrados.some(r => r.status !== 'fulfilled' || r.value !== true)) {
+      falhar(409, 'CHECKOUT_ABERTO', 'Uma preferência ainda está aberta no Mercado Pago. Tente iniciar novamente após a confirmação do encerramento.');
+    }
+    const segundo = await iniciarOuPreparar();
+    if (segundo.checkouts) falhar(409, 'CHECKOUT_ABERTO', 'Uma preferência ainda está aberta no Mercado Pago.');
+    return segundo;
   }
 
   async function concluir(uid, caronaId) {
@@ -191,26 +217,72 @@ export function criarServicoCaronas(deps = {}) {
   async function pagamentosDaCarona(leitor, caronaId) {
     const consulta = col('pagamentos').where('caronaId', '==', caronaId);
     const resultado = await leitor.get(consulta);
-    return (resultado.docs || []).map(p => p.data() || {});
+    return (resultado.docs || []).map(p => ({ ...p.data(), id: p.id }));
   }
 
-  async function cancelar(uid, caronaId) {
+  function pagamentosDaReserva(pagamentos, caronaId, pedido) {
+    return pagamentos.filter(p => p.passageiroUid === pedido.passageiroUid &&
+      p.motoristaUid === pedido.motoristaUid && p.solicitacaoId === solicitacaoId(caronaId, pedido.passageiroUid));
+  }
+
+  function pagamentoConfirmado(pagamentos) {
+    return pagamentos.some(p => p.status === 'APROVADO' && !p.reembolso);
+  }
+
+  async function removerReservaNaoPaga(uid, caronaId, passageiroUid) {
+    exigirId(caronaId);
+    exigirId(passageiroUid);
+    const resolver = preparar => db().runTransaction(async tx => {
+      const carona = await carregarCarona(tx, caronaId);
+      exigirMotoristaDono(carona, uid);
+      if (!(carona.dados.valor > 0) || !['ABERTA', 'LOTADA'].includes(carona.dados.status)
+          || millis(carona.dados.iniciadaEm) !== null || caronaPrazoDeInicioEncerrado(carona.dados, d.agoraMs())) {
+        falhar(409, 'TRANSICAO_INVALIDA', 'A reserva não pode mais ser removida.');
+      }
+      const ref = col('solicitacoes_caronas').doc(solicitacaoId(caronaId, passageiroUid));
+      const pedido = exigirPedidoDaCarona(await tx.get(ref), caronaId, passageiroUid, carona);
+      if (pedido.status !== 'ACEITA') falhar(409, 'TRANSICAO_INVALIDA', 'Esta reserva não está aceita.');
+      const pagamentos = pagamentosDaReserva(await pagamentosDaCarona(tx, caronaId), caronaId, pedido);
+      const bloqueante = pagamentoQueBloqueiaCheckout(pagamentos);
+      if (bloqueante) {
+        if (preparar && !pagamentos.some(p => p.mpPaymentId && !['RECUSADO', 'CANCELADO'].includes(p.status))
+            && preferenciaSemCobranca(bloqueante)) return { checkout: bloqueante };
+        falhar(409, 'RESERVA_FINANCEIRA', 'Há pagamento confirmado ou em conferência para esta reserva.');
+      }
+      const vagas = Math.min(carona.dados.vagasTotais, carona.dados.vagasDisponiveis + 1);
+      tx.update(ref, { status: 'CANCELADA', statusAnterior: 'ACEITA', motivoEncerramento: 'RESERVA_NAO_PAGA', canceladaEm: d.serverTimestamp() });
+      tx.update(carona.ref, { vagasDisponiveis: vagas, status: 'ABERTA', atualizadoEm: d.serverTimestamp() });
+      return { status: 'CANCELADA', vagasDisponiveis: vagas };
+    });
+    const resultado = await resolver(true);
+    if (!resultado.checkout) return resultado;
+    if (!await d.conferirCheckoutSemCobranca(resultado.checkout)) {
+      falhar(409, 'RESERVA_FINANCEIRA', 'Aguarde o encerramento e a conferência do checkout antes de remover esta reserva.');
+    }
+    return resolver(false);
+  }
+
+  function checkoutAindaAtivo(p, agora) {
+    const vence = millis(p.checkoutVenceEm);
+    return !p.checkoutEncerradoEm && (vence === null || vence > agora)
+      && Boolean(p.mpPreferenceId || p.checkoutEmCriacao || p.checkoutIncerto);
+  }
+
+  async function cancelar(uid, caronaId, motivoInformado) {
     exigirId(caronaId, 'identificador da carona');
-    return db().runTransaction(async tx => {
+    const motivo = typeof motivoInformado === 'string' ? motivoInformado.trim() : '';
+    if (motivo.length < 5 || motivo.length > 300) falhar(400, 'MOTIVO_INVALIDO', 'Informe um motivo de 5 a 300 caracteres.');
+    const resultado = await db().runTransaction(async tx => {
       const agora = d.agoraMs();
       const carona = await carregarCarona(tx, caronaId);
+      exigirMotoristaDono(carona, uid);
       const pedidos = await tx.get(col('solicitacoes_caronas').where('caronaId', '==', caronaId));
       const pagamentos = await pagamentosDaCarona(tx, caronaId);
-      exigirMotoristaDono(carona, uid);
-      if (carona.dados.status !== 'ABERTA' && carona.dados.status !== 'LOTADA') {
+      if (!['ABERTA', 'LOTADA'].includes(carona.dados.status) || millis(carona.dados.iniciadaEm) !== null) {
         falhar(409, 'TRANSICAO_INVALIDA', MENSAGEM_ESTADO[exibicaoDeCarona(carona.dados, agora)] || 'Esta carona não pode mais ser cancelada.');
       }
-      const saida = millis(carona.dados.dataHoraSaida);
-      if (typeof saida !== 'number' || agora >= saida) {
-        falhar(409, 'FORA_DA_JANELA', 'Só é possível cancelar caronas futuras que ainda não iniciaram.');
-      }
-      const bloqueio = bloqueioFinanceiro(pagamentos);
-      if (bloqueio) falhar(409, bloqueio.codigo, bloqueio.mensagem);
+      if (caronaPrazoDeInicioEncerrado(carona.dados, agora)) falhar(409, 'CARONA_VENCIDA', MENSAGEM_ESTADO.EXPIRADA);
+      const encerramento = { status: 'CANCELADA', motivoCancelamento: motivo };
       let canceladas = 0;
       for (const p of pedidos.docs || []) {
         const dados = p.data() || {};
@@ -219,9 +291,21 @@ export function criarServicoCaronas(deps = {}) {
           canceladas++;
         }
       }
+      tx.set(col('caronas_encerramentos').doc(caronaId), { ...encerramento, encerradaEm: d.serverTimestamp() });
+      enfileirarReembolsos(tx, pagamentos, encerramento, agora);
       tx.update(carona.ref, { status: 'CANCELADA', canceladaEm: d.serverTimestamp(), canceladaPor: uid, atualizadoEm: d.serverTimestamp() });
-      return { status: 'CANCELADA', solicitacoesCanceladas: canceladas };
+      return { canceladas, agora, checkouts: pagamentos.filter(p => p.mpPreferenceId && checkoutAindaAtivo(p, agora)) };
     });
+    // O cancelamento já está persistido. A varredura repete o encerramento se o provedor estiver indisponível.
+    void Promise.allSettled(resultado.checkouts.map(async p => d.programarCheckout(p, resultado.agora)));
+    return { status: 'CANCELADA', solicitacoesCanceladas: resultado.canceladas };
+  }
+
+  function enfileirarReembolsos(tx, pagamentos, encerramento, agora) {
+    for (const p of pagamentos) {
+      const campos = agendarReembolso(p, encerramento, new Date(agora));
+      if (campos.reembolso) tx.update(col('pagamentos').doc(p.id), campos);
+    }
   }
 
   async function confirmarParticipacao(uid, caronaId) {
@@ -317,6 +401,16 @@ export function criarServicoCaronas(deps = {}) {
     return (await reputacaoDe([uid]))[uid];
   }
 
+  async function avaliacoesPublicadas(uid) {
+    exigirId(uid);
+    const resultado = await col('avaliacoes').where('avaliadoUid', '==', uid).get();
+    const agora = d.agoraMs();
+    return { avaliacoes: resultado.docs.map(doc => doc.data())
+      .filter(a => notaValida(a.nota) && avaliacaoRevelada(a, agora))
+      .sort((a, b) => (millis(b.criadoEm) ?? 0) - (millis(a.criadoEm) ?? 0))
+      .map(a => ({ nota: a.nota, comentario: a.comentario ?? '' })) };
+  }
+
   // ───────────────────────── Situação, participantes e avaliações ─────────────────────────
 
   async function pedidosDaCarona(caronaId) {
@@ -333,7 +427,8 @@ export function criarServicoCaronas(deps = {}) {
     const caronaDoc = await col('caronas').doc(caronaId).get();
     if (!caronaDoc.exists) falhar(404, 'CARONA_INEXISTENTE', 'Carona não encontrada.');
     const carona = caronaDoc.data() || {};
-    const estado = exibicaoDeCarona(carona, agora);
+    const exibido = exibicaoDeCarona(carona, agora);
+    const estado = exibido === 'AGUARDANDO_INICIO' && caronaPrazoDeInicioEncerrado(carona, agora) ? 'EXPIRADA' : exibido;
     const dono = carona.motoristaUid === uid;
     const saida = millis(carona.dataHoraSaida);
     const acoes = { iniciar: false, concluir: false, cancelar: false, confirmarParticipacao: false, confirmarConclusao: false, avaliar: false };
@@ -341,26 +436,52 @@ export function criarServicoCaronas(deps = {}) {
     let papel = 'NENHUM';
     let minhaSolicitacao = null;
     let veiculo = null;
+    let pagamento = null;
+    let reservasFinanceiras = [];
+    let alvosDenuncia = [];
+    let podePagar = false;
+    let podeSolicitar = false;
 
     if (dono) {
       papel = 'MOTORISTA';
       const pedidos = await pedidosDaCarona(caronaId);
       const aceitos = pedidos.filter(p => p.status === 'ACEITA');
+      const vinculados = pedidos.filter(p => idValido(p.passageiroUid) && p.motoristaUid === uid
+        && (p.status === 'ACEITA' || (p.status === 'CANCELADA' && p.statusAnterior === 'ACEITA')));
+      if (!leve) {
+        const pagamentos = carona.valor > 0 ? await pagamentosDaCarona({ get: consulta => consulta.get() }, caronaId) : [];
+        const identificados = await Promise.all(vinculados.map(async (p, i) => ({
+          uid: p.passageiroUid,
+          nome: (passageiroElegivel(p, carona) ? await nomeAbreviadoDe(p.passageiroUid) : null)
+            ?? (vinculados.length === 1 ? 'Passageiro' : `Passageiro ${i + 1}`)
+        })));
+        alvosDenuncia = identificados.filter((_, i) => reservaElegivelParaDenuncia(vinculados[i], caronaId, carona));
+        if (carona.valor > 0) reservasFinanceiras = vinculados.map((p, i) => {
+          const doPassageiro = pagamentosDaReserva(pagamentos, caronaId, p);
+          const bloqueante = pagamentoQueBloqueiaCheckout(doPassageiro);
+          const relevante = bloqueante || doPassageiro.sort((a, b) => (millis(b.criadoEm) ?? 0) - (millis(a.criadoEm) ?? 0))[0];
+          return { ...identificados[i], status: relevante ? statusPagamentoExibicao(relevante, agora) : 'AGUARDANDO',
+            reembolso: reembolsoPublico(relevante?.reembolso),
+            podeRemover: p.status === 'ACEITA' && ['ABERTA', 'LOTADA', 'AGUARDANDO_INICIO'].includes(estado)
+              && (!bloqueante || preferenciaSemCobranca(bloqueante)) };
+        });
+      }
       const perfil = await col('usuarios').doc(uid).get();
       const apto = perfil.exists && motoristaApto(perfil.data(), agora);
-      if ((carona.status === 'ABERTA' || carona.status === 'LOTADA') && estado !== 'EXPIRADA') {
+      if ((carona.status === 'ABERTA' || carona.status === 'LOTADA') && estado !== 'EM_ANDAMENTO' && estado !== 'EXPIRADA') {
         const cedo = agora < saida - JANELA_INICIO_ANTES_MS;
-        if (cedo) bloqueios.iniciar = 'A viagem só pode ser iniciada a partir de 30 minutos antes do horário previsto.';
+        const tarde = caronaPrazoDeInicioEncerrado(carona, agora);
+        if (tarde) bloqueios.iniciar = 'A tolerância de 15 minutos para iniciar a carona encerrou.';
+        else if (cedo) bloqueios.iniciar = 'A viagem só pode ser iniciada a partir de 30 minutos antes do horário previsto.';
         else if (!aceitos.length) bloqueios.iniciar = 'É preciso ao menos um passageiro aceito para iniciar a viagem.';
         else if (!apto) bloqueios.iniciar = 'Sua CNH ou aprovação de motorista não está vigente.';
-        acoes.iniciar = !cedo && aceitos.length > 0 && apto;
-        if (agora < saida) {
-          acoes.cancelar = true;
-          if (!leve) {
-            const bloqueio = bloqueioFinanceiro(await pagamentosDaCarona({ get: consulta => consulta.get() }, caronaId));
-            if (bloqueio) bloqueios.cancelar = bloqueio.mensagem;
-          }
+        acoes.iniciar = !cedo && !tarde && aceitos.length > 0 && apto;
+        if (acoes.iniciar && !leve && reservasFinanceiras.some(r => aceitos.some(p => p.passageiroUid === r.uid)
+          && (r.status !== 'APROVADO' || r.reembolso))) {
+          acoes.iniciar = false;
+          bloqueios.iniciar = 'Confirme os pagamentos ou resolva as reservas não pagas.';
         }
+        acoes.cancelar = true;
       }
       acoes.concluir = estado === 'EM_ANDAMENTO';
       if (carona.status === 'CONCLUIDA') {
@@ -371,8 +492,12 @@ export function criarServicoCaronas(deps = {}) {
     } else {
       const pedidoDoc = await col('solicitacoes_caronas').doc(solicitacaoId(caronaId, uid)).get();
       const pedido = pedidoDoc.exists ? pedidoDoc.data() || {} : null;
+      podeSolicitar = !pedido && estado === 'ABERTA' && saida !== null && agora < saida;
       if (pedido && pedido.passageiroUid === uid) {
         papel = 'PASSAGEIRO';
+        if (!leve && idValido(carona.motoristaUid) && reservaElegivelParaDenuncia(pedido, caronaId, carona)) {
+          alvosDenuncia = [{ uid: carona.motoristaUid, nome: 'Motorista' }];
+        }
         minhaSolicitacao = {
           status: pedido.status,
           participacaoConfirmadaEm: iso(pedido.participacaoConfirmadaEm),
@@ -380,6 +505,16 @@ export function criarServicoCaronas(deps = {}) {
         };
         const concluidaEm = millis(carona.concluidaEm);
         const aceito = pedido.status === 'ACEITA' && pedido.motoristaUid === carona.motoristaUid;
+        if (!leve) {
+          const anteriores = await col('pagamentos').where('solicitacaoId', '==', pedidoDoc.id).get();
+          const proprios = anteriores.docs.map(p => ({ ...p.data(), id: p.id })).filter(p => p.passageiroUid === uid && p.caronaId === caronaId);
+          const bloqueante = pagamentoQueBloqueiaCheckout(proprios);
+          const exibido = bloqueante || proprios.sort((a, b) => (millis(b.criadoEm) ?? 0) - (millis(a.criadoEm) ?? 0))[0];
+          if (exibido) pagamento = { id: exibido.id, status: statusPagamentoExibicao(exibido, agora),
+            modoCheckout: exibido.split === true ? 'TESTE_COM_SPLIT' : 'TESTE_SEM_SPLIT',
+            ...(exibido.reembolso ? { reembolso: reembolsoPublico(exibido.reembolso) } : {}) };
+          podePagar = aceito && (!bloqueante || preferenciaSemCobranca(bloqueante)) && caronaAceitaPagamento(carona, agora);
+        }
         if (aceito) {
           const semParticipacao = millis(pedido.participacaoConfirmadaEm) === null;
           acoes.confirmarParticipacao = semParticipacao && (estado === 'EM_ANDAMENTO'
@@ -402,6 +537,17 @@ export function criarServicoCaronas(deps = {}) {
 
     const resposta = { caronaId, statusExibicao: estado, papel, acoes, minhaSolicitacao };
     if (!leve) {
+      if (estado === 'EXPIRADA') resposta.motivoEncerramento = motivoEncerramento({ status: estado });
+      if (estado === 'CANCELADA' && papel !== 'NENHUM') {
+        const encerramento = (await col('caronas_encerramentos').doc(caronaId).get()).data();
+        resposta.motivoEncerramento = motivoEncerramento({ ...encerramento, status: estado });
+      }
+      resposta.pagamento = pagamento;
+      resposta.alvosDenuncia = alvosDenuncia;
+      resposta.reservasFinanceiras = reservasFinanceiras;
+      resposta.podePagar = podePagar;
+      resposta.podeSolicitar = podeSolicitar;
+      resposta.prazoPartidaRestanteMs = saida !== null ? Math.max(0, saida - agora) : 0;
       resposta.bloqueios = bloqueios;
       resposta.veiculo = veiculo;
       resposta.iniciadaEm = iso(carona.iniciadaEm);
@@ -476,6 +622,7 @@ export function criarServicoCaronas(deps = {}) {
     const caronaId = exigirId(corpo?.caronaId, 'identificador da carona');
     const avaliadoUid = exigirId(corpo?.avaliadoUid, 'identificador do avaliado');
     if (!notaValida(corpo?.nota)) falhar(400, 'NOTA_INVALIDA', 'A nota precisa ser um número inteiro de 1 a 5.');
+    const comentario = textoPrivado(corpo?.comentario, 500, { codigo: 'COMENTARIO_INVALIDO' });
     if (avaliadoUid === uid) falhar(400, 'AUTOAVALIACAO', 'Você não pode avaliar a si mesmo.');
     return db().runTransaction(async tx => {
       const agora = d.agoraMs();
@@ -505,6 +652,7 @@ export function criarServicoCaronas(deps = {}) {
         caronaId, avaliadorUid: uid, avaliadoUid, motoristaUid, passageiroUid,
         papelAvaliador: uid === motoristaUid ? 'MOTORISTA' : 'PASSAGEIRO',
         nota: corpo.nota,
+        ...(comentario ? { comentario } : {}),
         criadoEm: d.serverTimestamp(),
         liberaEm: new Date(libera),
         parCompleto: par.exists
@@ -519,33 +667,44 @@ export function criarServicoCaronas(deps = {}) {
   /** Persiste EXPIRADA em caronas vencidas e encerra solicitações pendentes. Idempotente e seguro após reinícios. */
   async function varrerExpiradas(limite = 200) {
     const agora = d.agoraMs();
-    const candidatas = await col('caronas').where('status', 'in', ['ABERTA', 'LOTADA', 'EM_ANDAMENTO']).limit(limite).get();
     let expiradas = 0;
-    for (const doc of candidatas.docs || []) {
-      if (exibicaoDeCarona(doc.data() || {}, agora) !== 'EXPIRADA') continue;
-      try {
-        await db().runTransaction(async tx => {
-          const atual = await tx.get(doc.ref);
-          if (!atual.exists) return;
-          const dados = atual.data() || {};
-          if (!['ABERTA', 'LOTADA', 'EM_ANDAMENTO'].includes(dados.status) || exibicaoDeCarona(dados, d.agoraMs()) !== 'EXPIRADA') return;
-          const pedidos = await tx.get(col('solicitacoes_caronas').where('caronaId', '==', doc.id));
-          tx.update(doc.ref, { status: 'EXPIRADA', expiradaEm: d.serverTimestamp(), atualizadoEm: d.serverTimestamp() });
-          for (const p of pedidos.docs || []) {
-            if ((p.data() || {}).status === 'PENDENTE') {
-              tx.update(p.ref, { status: 'CANCELADA', statusAnterior: 'PENDENTE', motivoEncerramento: 'CARONA_EXPIRADA', canceladaEm: d.serverTimestamp() });
+    let cursor;
+    for (;;) {
+      const consulta = col('caronas').where('status', 'in', ['ABERTA', 'LOTADA']).orderBy(FieldPath.documentId()).limit(limite);
+      const { docs } = await (cursor ? consulta.startAfter(cursor) : consulta).get();
+      for (const doc of docs) {
+        if (!caronaPrazoDeInicioEncerrado(doc.data(), agora) || millis(doc.data()?.iniciadaEm) !== null) continue;
+        try {
+          const expirou = await db().runTransaction(async tx => {
+            const atual = await tx.get(doc.ref);
+            if (!atual.exists) return;
+            const dados = atual.data() || {};
+            const instante = d.agoraMs();
+            if (!['ABERTA', 'LOTADA'].includes(dados.status) || millis(dados.iniciadaEm) !== null || !caronaPrazoDeInicioEncerrado(dados, instante)) return;
+            const pagamentos = await pagamentosDaCarona(tx, doc.id);
+            const pedidos = await tx.get(col('solicitacoes_caronas').where('caronaId', '==', doc.id));
+            tx.update(doc.ref, { status: 'EXPIRADA', expiradaEm: d.serverTimestamp(), atualizadoEm: d.serverTimestamp() });
+            enfileirarReembolsos(tx, pagamentos, { status: 'EXPIRADA' }, instante);
+            for (const p of pedidos.docs || []) {
+              if ((p.data() || {}).status === 'PENDENTE') {
+                tx.update(p.ref, { status: 'CANCELADA', statusAnterior: 'PENDENTE', motivoEncerramento: 'CARONA_EXPIRADA', canceladaEm: d.serverTimestamp() });
+              }
             }
-          }
-          expiradas++;
-        });
-      } catch { /* a próxima varredura tenta de novo */ }
+            return true;
+          });
+          if (expirou) expiradas++;
+        } catch { /* a próxima varredura tenta de novo */ }
+      }
+      if (docs.length < limite) break;
+      cursor = docs.at(-1);
     }
     return { expiradas };
   }
 
   return {
     aceitar, recusar, iniciar, concluir, cancelar, confirmarParticipacao, confirmarConclusao,
-    situacao, situacoes, participantes, avaliar, consultarReputacoes, minhaReputacao, varrerExpiradas
+    situacao, situacoes, participantes, avaliar, consultarReputacoes, minhaReputacao, varrerExpiradas,
+    avaliacoesPublicadas, removerReservaNaoPaga, denunciar: denuncias.registrar
   };
 }
 
@@ -592,14 +751,17 @@ export function criarTratadorCaronas(deps = {}) {
     [/^\/api\/caronas\/([^/]+)\/participantes$/, 'GET', async (uid, m) => servico.participantes(uid, m[1])],
     [/^\/api\/caronas\/([^/]+)\/iniciar$/, 'POST', async (uid, m) => servico.iniciar(uid, m[1])],
     [/^\/api\/caronas\/([^/]+)\/concluir$/, 'POST', async (uid, m) => servico.concluir(uid, m[1])],
-    [/^\/api\/caronas\/([^/]+)\/cancelar$/, 'POST', async (uid, m) => servico.cancelar(uid, m[1])],
+    [/^\/api\/caronas\/([^/]+)\/cancelar$/, 'POST', async (uid, m, req) => servico.cancelar(uid, m[1], (await lerJson(req))?.motivo)],
     [/^\/api\/caronas\/([^/]+)\/participacao\/confirmar$/, 'POST', async (uid, m) => servico.confirmarParticipacao(uid, m[1])],
     [/^\/api\/caronas\/([^/]+)\/conclusao\/confirmar$/, 'POST', async (uid, m) => servico.confirmarConclusao(uid, m[1])],
     [/^\/api\/caronas\/([^/]+)\/solicitacoes\/([^/]+)\/aceitar$/, 'POST', async (uid, m) => servico.aceitar(uid, m[1], m[2])],
     [/^\/api\/caronas\/([^/]+)\/solicitacoes\/([^/]+)\/recusar$/, 'POST', async (uid, m) => servico.recusar(uid, m[1], m[2])],
+    [/^\/api\/caronas\/([^/]+)\/solicitacoes\/([^/]+)\/remover-nao-paga$/, 'POST', async (uid, m) => servico.removerReservaNaoPaga(uid, m[1], m[2])],
+    [/^\/api\/caronas\/([^/]+)\/denuncias$/, 'POST', async (uid, m, req) => ({ __status: 201, ...(await servico.denunciar(uid, m[1], await lerJson(req))) })],
     [/^\/api\/avaliacoes$/, 'POST', async (uid, m, req) => ({ __status: 201, ...(await servico.avaliar(uid, await lerJson(req))) })],
     [/^\/api\/reputacao\/consultar$/, 'POST', async (uid, m, req) => servico.consultarReputacoes((await lerJson(req)).uids)],
-    [/^\/api\/reputacao\/minha$/, 'GET', async uid => servico.minhaReputacao(uid)]
+    [/^\/api\/reputacao\/minha$/, 'GET', async uid => servico.minhaReputacao(uid)],
+    [/^\/api\/reputacao\/([^/]+)\/avaliacoes$/, 'GET', async (uid, m) => servico.avaliacoesPublicadas(m[1] === 'minha' ? uid : m[1])]
   ];
 
   const tratador = async function tratarCaronas(req, res, url) {
@@ -636,4 +798,4 @@ export function definirTratadorCaronasParaTeste(tratador) {
   tratadorAtual = tratador;
 }
 
-export { EXPIRA_APOS_SAIDA_MS, EXPIRA_EM_ANDAMENTO_MS };
+export { EXPIRA_APOS_SAIDA_MS };

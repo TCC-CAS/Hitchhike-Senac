@@ -26,7 +26,14 @@ try {
     const rotulo=await ler(regioes.rotulo),valor=await ler(regioes.valor,campo==='categoria'?'ABCDE':campo==='validade'?'0123456789/.-':'');
     resultados[campo]={text:rotulo.text.trim()+'\n'+valor.text.trim(),confidence:valor.confidence};
    }
-   parentPort.postMessage({...interpretarRegioes(resultados),qrDetectado:true});
+   const porRegioes=interpretarRegioes(resultados);
+   if(porRegioes.camposPendentes.length<3){
+    parentPort.postMessage({...porRegioes,qrDetectado:true});
+   }else{
+    await worker.setParameters({tessedit_pageseg_mode:'3',tessedit_char_whitelist:''});
+    const {data}=await worker.recognize(canvas.toBuffer('image/png'));
+    parentPort.postMessage({...sugerirCnh(data.text,data.confidence),metodo:'pdf_pagina',qrDetectado:true,mensagem:'PDF lido em página completa (layout alternativo). '+sugerirCnh(data.text,data.confidence).mensagem});
+   }
   }else{const {data}=await worker.recognize(canvas.toBuffer('image/png'));parentPort.postMessage({...sugerirCnh(data.text,data.confidence),metodo:'pdf_pagina',qrDetectado:true,mensagem:'PDF sem layout reconhecido. '+sugerirCnh(data.text,data.confidence).mensagem});}
  }else{const {data}=await worker.recognize(Buffer.from(workerData.buffer));parentPort.postMessage({...sugerirCnh(data.text,data.confidence),metodo:'imagem'});}
  }

@@ -13,6 +13,7 @@
 .cnh-item-erro{border-color:#ecc6be!important;background:#fdf3f1!important}.cnh-item-erro .cnh-icone{background:#fbe9e5;color:var(--red)}
 .cnh-item-pendente{border-color:#ead9ab!important;background:#fdf9ec!important}.cnh-item-pendente .cnh-icone{background:#fbf1d9;color:#987821}
 .cnh-divergencia-box{background:#fdf3f1;border:1px solid #ecc6be;color:var(--red);border-radius:8px;padding:10px 12px;margin:10px 0;font-size:12px}.cnh-divergencia-box p{margin-top:4px;color:var(--ink)}
-.cnh-alerta-id{color:var(--red)!important;font-weight:600}
 .cnh-check-divergencia{background:#fdf3f1;border:1px solid #ecc6be;border-radius:8px;padding:10px 12px}
+.cnh-check-divergencia[hidden]{display:none}
+.cnh-identidade-abreviada{background:#fdf9ec;border-color:#ead9ab;color:#6b500d}
 .cnh-manual-details{border:1px dashed var(--line);border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:12px}.cnh-manual-details summary{cursor:pointer;font-weight:600;color:var(--muted)}

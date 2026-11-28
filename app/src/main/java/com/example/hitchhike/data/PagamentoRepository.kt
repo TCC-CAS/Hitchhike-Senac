@@ -8,25 +8,38 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import kotlin.coroutines.resume
 
 /** Resultado da criação do checkout (valores apenas informativos; o backend é a fonte da verdade). */
 data class PreferenciaPagamento(
     val pagamentoId: String,
-    val checkoutUrl: String
+    val checkoutUrl: String,
+    val modoCheckout: ModoCheckout? = null
 )
 
-/** Status validado pelo backend: PENDENTE, APROVADO, RECUSADO ou DIVERGENTE. */
+enum class ModoCheckout {
+    TESTE_COM_SPLIT, TESTE_SEM_SPLIT;
+
+    companion object {
+        fun ler(valor: String?): ModoCheckout? = entries.firstOrNull { it.name == valor }
+    }
+}
+
+/** Status de criação do checkout ou da cobrança consultada pelo backend. */
 data class StatusPagamento(
     val pagamentoId: String,
-    val status: String
+    val status: String,
+    val reembolso: ReembolsoPagamento? = null,
+    val modoCheckout: ModoCheckout? = null
 )
 
 /** Vínculo OAuth do motorista; `splitAtivo` indica se o servidor está com o split habilitado. */
 data class VinculoMercadoPago(
     val vinculado: Boolean,
-    val splitAtivo: Boolean
+    val splitAtivo: Boolean,
+    val autorizacaoEmAndamento: Boolean? = null
 )
 
 enum class FalhaPagamento {
@@ -58,13 +71,15 @@ class PagamentoRepository(
             verificarCodigo(codigo, json)
             val id = json.optString("pagamentoId")
             val url = json.optString("checkoutUrl")
-            if (id.isBlank() || !url.startsWith("https://")) {
+            val endereco = runCatching { URI(url) }.getOrNull()
+            if (id.isBlank() || endereco?.scheme != "https" || endereco.host !in HOSTS_MERCADO_PAGO
+                || endereco.userInfo != null || endereco.port !in setOf(-1, 443)) {
                 throw PagamentoException(
                     FalhaPagamento.INDISPONIVEL,
                     "Resposta inválida do servidor de pagamentos."
                 )
             }
-            PreferenciaPagamento(id, url)
+            PreferenciaPagamento(id, url, ModoCheckout.ler(json.optString("modoCheckout")))
         }
 
     suspend fun consultarStatus(pagamentoId: String): Result<StatusPagamento> =
@@ -76,9 +91,14 @@ class PagamentoRepository(
             )
             verificarCodigo(codigo, json)
             val status = json.optString("status").uppercase()
+            val r = json.optJSONObject("reembolso")
             StatusPagamento(
                 pagamentoId,
-                if (status in STATUS_CONHECIDOS) status else "PENDENTE"
+                if (status in STATUS_CONHECIDOS) status else "PENDENTE",
+                CaronasParser.reembolso(
+                    r?.optString("status"), r?.opt("valorPrevistoCentavos") as? Number, r?.opt("valorDevolvidoCentavos") as? Number
+                ),
+                ModoCheckout.ler(json.optString("modoCheckout"))
             )
         }
 
@@ -89,7 +109,8 @@ class PagamentoRepository(
             verificarCodigo(codigo, json)
             VinculoMercadoPago(
                 vinculado = json.optBoolean("vinculado", false),
-                splitAtivo = json.optBoolean("splitAtivo", false)
+                splitAtivo = json.optBoolean("splitAtivo", false),
+                autorizacaoEmAndamento = json.opt("autorizacaoEmAndamento") as? Boolean
             )
         }
 
@@ -210,6 +231,12 @@ class PagamentoRepository(
     }
 
     companion object {
-        val STATUS_CONHECIDOS = setOf("PENDENTE", "APROVADO", "RECUSADO", "DIVERGENTE")
+        private val HOSTS_MERCADO_PAGO = setOf(
+            "www.mercadopago.com.br", "www.mercadopago.com", "sandbox.mercadopago.com.br", "sandbox.mercadopago.com"
+        )
+        val STATUS_CONHECIDOS = setOf(
+            "PREFERENCIA_CRIADA", "PREFERENCIA_EXPIRADA", "PENDENTE", "EM_PROCESSAMENTO",
+            "APROVADO", "RECUSADO", "CANCELADO", "DIVERGENTE"
+        )
     }
 }

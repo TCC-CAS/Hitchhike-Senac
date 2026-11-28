@@ -130,6 +130,7 @@ object AvaliacaoDialog {
             view.findViewById(R.id.estrela5)
         )
         val notaTexto = view.findViewById<TextView>(R.id.tvNotaSelecionada)
+        val comentario = view.findViewById<android.widget.EditText>(R.id.etComentarioAvaliacao)
         var nota = 0
         var enviando = false
         var enviada = false
@@ -178,6 +179,7 @@ object AvaliacaoDialog {
                     caronaId = caronaId,
                     avaliadoUid = avaliadoUid,
                     nota = nota,
+                    comentario = comentario.text.toString().trim(),
                     onSuccess = { revelada ->
                         enviando = false
                         enviada = true

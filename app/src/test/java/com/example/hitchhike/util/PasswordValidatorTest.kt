@@ -115,4 +115,21 @@ class PasswordValidatorTest {
         assertFalse(PasswordValidator.isValid("Senac@2026", ""))
         assertFalse(PasswordValidator.avaliar("", "").confirmacaoCorresponde)
     }
+
+    @Test
+    fun extraiOobCodeDeLinkCompletoDoFirebaseOuCodigoDireto() {
+        val linkFirebase =
+            "https://hitchhike-9568f.firebaseapp.com/__/auth/action?mode=resetPassword&oobCode=AbCdEf1234567890_XyZ-987&apiKey=AIzaSyDummy&lang=pt"
+        assertEquals(
+            "AbCdEf1234567890_XyZ-987",
+            PasswordValidator.extrairOobCode(linkFirebase)
+        )
+        assertEquals(
+            "AbCdEf1234567890_XyZ-987",
+            PasswordValidator.extrairOobCode("  AbCdEf1234567890_XyZ-987  ")
+        )
+        assertNull(PasswordValidator.extrairOobCode(""))
+        assertNull(PasswordValidator.extrairOobCode("curto"))
+        assertNull(PasswordValidator.extrairOobCode("https://exemplo.com/sem-parametro"))
+    }
 }

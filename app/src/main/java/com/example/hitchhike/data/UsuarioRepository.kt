@@ -83,6 +83,8 @@ class UsuarioRepository(context: Context) {
                 veiculoCor = cor.trim(),
                 condutorValidado = false,
                 cnhRevisaoNecessaria = true,
+                cnhTipoHabilitacao = null,
+                cnhCategoria = null,
                 solicitacaoMotoristaStatus = "PENDENTE",
                 motivoRecusaMotorista = null,
                 papelAtivo = PapelUsuario.PASSAGEIRO.name
@@ -124,9 +126,16 @@ class UsuarioRepository(context: Context) {
         papelAtivo: String? = null,
         solicitacaoStatus: String? = null,
         motivoRecusa: String? = null,
-        atualizarSolicitacao: Boolean = false
+        atualizarSolicitacao: Boolean = false,
+        tipoHabilitacao: String? = TIPO_MANTER,
+        categoriaCnh: String?
     ) {
         val usuario = dao.buscarPorId(usuarioId) ?: return
+        val novoTipo = if (tipoHabilitacao == TIPO_MANTER) {
+            usuario.cnhTipoHabilitacao
+        } else {
+            tipoHabilitacao?.trim()?.uppercase()?.takeIf { it == "DEFINITIVA" || it == "PPD" }
+        }
         val novoPapel = papelAtivo?.takeIf {
             it == PapelUsuario.MOTORISTA.name || it == PapelUsuario.PASSAGEIRO.name
         } ?: usuario.papelAtivo
@@ -151,9 +160,15 @@ class UsuarioRepository(context: Context) {
                 status = status?.takeIf { it.isNotBlank() } ?: usuario.status,
                 papelAtivo = novoPapel,
                 solicitacaoMotoristaStatus = novoStatusSol,
-                motivoRecusaMotorista = novoMotivo
+                motivoRecusaMotorista = novoMotivo,
+                cnhTipoHabilitacao = novoTipo,
+                cnhCategoria = categoriaCnh?.takeIf { it.isNotBlank() }
             )
         )
+    }
+
+    companion object {
+        const val TIPO_MANTER = "__MANTER__"
     }
 
 }

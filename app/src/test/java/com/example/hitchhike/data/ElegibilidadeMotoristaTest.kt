@@ -18,7 +18,9 @@ class ElegibilidadeMotoristaTest {
             papelAtivo = "MOTORISTA",
             cnhValidade = "2030-11-18",
             cnhRevisaoNecessaria = false,
-            hojeIsoSp = hoje
+            hojeIsoSp = hoje,
+            tipoHabilitacao = "DEFINITIVA",
+            categoriaCnh = "B"
         )
         assertTrue(r.apto)
         assertEquals(EstadoMotorista.APTO, r.estado)
@@ -33,7 +35,9 @@ class ElegibilidadeMotoristaTest {
             papelAtivo = "MOTORISTA",
             cnhValidade = hoje,
             cnhRevisaoNecessaria = false,
-            hojeIsoSp = hoje
+            hojeIsoSp = hoje,
+            tipoHabilitacao = "DEFINITIVA",
+            categoriaCnh = "B"
         )
         assertTrue(r.apto)
         assertEquals(0, r.diasRestantes)
@@ -79,6 +83,31 @@ class ElegibilidadeMotoristaTest {
         )
         assertFalse(validadeInvalida.apto)
         assertEquals(EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA, validadeInvalida.estado)
+
+        // Sem tipoHabilitacao explícito ou NAO_IDENTIFICADA nunca assume DEFINITIVA automaticamente
+        val semTipo = ElegibilidadeMotorista.avaliar(
+            status = "ATIVO",
+            condutorValidado = true,
+            papelAtivo = "MOTORISTA",
+            cnhValidade = "2030-11-18",
+            cnhRevisaoNecessaria = false,
+            hojeIsoSp = hoje,
+            tipoHabilitacao = null
+        )
+        assertFalse(semTipo.apto)
+        assertEquals(EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA, semTipo.estado)
+
+        val naoIdentificada = ElegibilidadeMotorista.avaliar(
+            status = "ATIVO",
+            condutorValidado = true,
+            papelAtivo = "MOTORISTA",
+            cnhValidade = "2030-11-18",
+            cnhRevisaoNecessaria = false,
+            hojeIsoSp = hoje,
+            tipoHabilitacao = "NAO_IDENTIFICADA"
+        )
+        assertFalse(naoIdentificada.apto)
+        assertEquals(EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA, naoIdentificada.estado)
     }
 
     @Test
@@ -123,7 +152,9 @@ class ElegibilidadeMotoristaTest {
             cnhValidade = "2030-01-01",
             cnhRevisaoNecessaria = false,
             hojeIsoSp = hoje,
-            exigirPapelMotorista = true
+            exigirPapelMotorista = true,
+            tipoHabilitacao = "DEFINITIVA",
+            categoriaCnh = "B"
         )
         assertFalse(passageiro.apto)
         assertEquals(EstadoMotorista.PAPEL_PASSAGEIRO, passageiro.estado)
@@ -168,5 +199,47 @@ class ElegibilidadeMotoristaTest {
         assertFalse(reenviada.apto)
         assertEquals(EstadoMotorista.REVISAO_PENDENTE, reenviada.estado)
         assertNull(reenviada.motivoRecusa)
+    }
+
+    @Test
+    fun exigeCategoriaBConfirmadaMesmoQuandoJaConstaComoAprovado() {
+        val categorias = listOf(null, "", "AB", "A", "ACC", "C", "D", "E", "AC", "AD", "AE", "B/E", "b")
+        for (categoria in categorias) {
+            val resultado = ElegibilidadeMotorista.avaliar(
+                status = "ATIVO",
+                condutorValidado = true,
+                papelAtivo = "MOTORISTA",
+                cnhValidade = "2030-11-18",
+                cnhRevisaoNecessaria = false,
+                hojeIsoSp = hoje,
+                tipoHabilitacao = "DEFINITIVA",
+                categoriaCnh = categoria
+            )
+            val esperado = if (categoria.isNullOrBlank()) EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA
+                else EstadoMotorista.CNH_CATEGORIA_INCOMPATIVEL
+            assertEquals(categoria, esperado, resultado.estado)
+            assertFalse(resultado.aprovadoComCnhVigente)
+        }
+    }
+
+    @Test
+    fun bloqueiaHabilitacaoProvisoriaPpdComoMotoristaPreservandoAcessoDePassageiro() {
+        val ppd = ElegibilidadeMotorista.avaliar(
+            status = "ATIVO",
+            condutorValidado = false,
+            papelAtivo = "PASSAGEIRO",
+            cnhValidade = "2027-05-10",
+            cnhRevisaoNecessaria = true,
+            hojeIsoSp = hoje,
+            exigirPapelMotorista = false,
+            solicitacaoStatus = "PENDENTE",
+            tipoHabilitacao = "PPD"
+        )
+        assertFalse(ppd.apto)
+        assertEquals(EstadoMotorista.CNH_PROVISORIA, ppd.estado)
+        assertTrue(
+            ElegibilidadeMotorista.mensagemBloqueio(ppd.estado)
+                .contains("Permissão para Dirigir (PPD / provisória)")
+        )
     }
 }

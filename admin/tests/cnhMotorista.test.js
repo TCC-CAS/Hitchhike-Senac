@@ -261,16 +261,21 @@ test('painel: abrir PDF, metadados, indicador na lista e OCR do documento armaze
 test('conferência vinculada ao PDF: hash/versão obrigatórios, aprovação grava o vínculo e cnhValidadeFimMs', async () => {
   await reiniciar();
   assert.equal((await enviar(ANA)).status, 201);
-  const conferencia = { nome: 'Pessoa Ficticia Teste', categoria: 'B', validade: '2099-12-31', documentoConferido: true, qrConferidoVio: true, observacao: 'Documento e QR conferidos em teste.' };
+  const conferencia = { nome: 'Pessoa Ficticia Teste', categoria: 'B', validade: '2099-12-31', tipoHabilitacao: 'DEFINITIVA', documentoConferido: true, qrConferidoVio: true, observacao: 'Documento e QR conferidos em teste.' };
   const salvar = extra => chamar('POST', '/api/cnh/uidAna', { sessao: true, body: { ...conferencia, ...extra } });
   assert.equal((await salvar({})).status, 409, 'sem o hash do PDF analisado');
   assert.equal((await salvar({ pdfSha256: 'f'.repeat(64), pdfVersao: 1 })).status, 409, 'hash de outro PDF');
   assert.equal((await salvar({ pdfSha256: sha256Hex(PDF), pdfVersao: 9 })).status, 409, 'versão errada');
   assert.equal((await chamar('POST', '/api/solicitacoes-motoristas/uidAna/decisao', { sessao: true, body: { decisao: 'aprovar' } })).status, 409, 'sem conferência não aprova');
+  // Sem confirmação explícita de CNH Definitiva, grava NAO_IDENTIFICADA e impede aprovação.
+  assert.equal((await salvar({ tipoHabilitacao: undefined, pdfSha256: sha256Hex(PDF), pdfVersao: 1 })).status, 200);
+  assert.equal(registro('uidAna').tipoHabilitacao, 'NAO_IDENTIFICADA');
+  assert.equal((await chamar('POST', '/api/solicitacoes-motoristas/uidAna/decisao', { sessao: true, body: { decisao: 'aprovar' } })).status, 409, 'sem tipo DEFINITIVA confirmado não aprova');
   assert.equal((await salvar({ pdfSha256: sha256Hex(PDF), pdfVersao: 1 })).status, 200);
   const u = fs_.docs.get('usuarios/uidAna');
   assert.equal(u.cnhValidade, '2099-12-31');
   assert.equal(u.cnhValidadeFimMs, fimDoDiaSP('2099-12-31'));
+  assert.equal(u.cnhTipoHabilitacao, 'DEFINITIVA');
   assert.equal(u.condutorValidado, false, 'conferir nunca concede acesso');
   assert.equal(registro('uidAna').pdfSha256, sha256Hex(PDF));
   assert.equal(registro('uidAna').documento.versao, 1, 'o registro do documento é preservado');
@@ -279,6 +284,7 @@ test('conferência vinculada ao PDF: hash/versão obrigatórios, aprovação gra
   const aprovado = fs_.docs.get('usuarios/uidAna');
   assert.equal(aprovado.condutorValidado, true);
   assert.equal(aprovado.papelAtivo, 'MOTORISTA');
+  assert.equal(aprovado.cnhTipoHabilitacao, 'DEFINITIVA');
   assert.equal(aprovado.cnhRevisaoNecessaria, false);
   assert.equal(aprovado.cnhValidadeFimMs, fimDoDiaSP('2099-12-31'));
   assert.equal(registro('uidAna').decisaoPdfSha256, sha256Hex(PDF));
@@ -288,7 +294,7 @@ test('conferência vinculada ao PDF: hash/versão obrigatórios, aprovação gra
 test('renovação: novo PDF retira a aprovação e uma conferência antiga não aprova o documento novo', async () => {
   await reiniciar();
   assert.equal((await enviar(ANA)).status, 201);
-  const base_ = { nome: 'Pessoa Ficticia Teste', categoria: 'B', validade: '2099-12-31', documentoConferido: true, qrConferidoVio: true, observacao: 'Documento e QR conferidos em teste.' };
+  const base_ = { nome: 'Pessoa Ficticia Teste', categoria: 'B', validade: '2099-12-31', tipoHabilitacao: 'DEFINITIVA', documentoConferido: true, qrConferidoVio: true, observacao: 'Documento e QR conferidos em teste.' };
   await chamar('POST', '/api/cnh/uidAna', { sessao: true, body: { ...base_, pdfSha256: sha256Hex(PDF), pdfVersao: 1 } });
   assert.equal((await chamar('POST', '/api/solicitacoes-motoristas/uidAna/decisao', { sessao: true, body: { decisao: 'aprovar' } })).status, 200);
   assert.equal(fs_.docs.get('solicitacoes_motoristas/uidAna').status, 'APROVADA');
@@ -328,7 +334,7 @@ test('renovação: novo PDF retira a aprovação e uma conferência antiga não 
 test('reenvio do MESMO arquivo também invalida a conferência (vínculo por versão)', async () => {
   await reiniciar();
   assert.equal((await enviar(ANA)).status, 201);
-  const conf = { nome: 'Pessoa Ficticia Teste', categoria: 'B', validade: '2099-12-31', documentoConferido: true, qrConferidoVio: true, observacao: 'Documento e QR conferidos em teste.' };
+  const conf = { nome: 'Pessoa Ficticia Teste', categoria: 'B', validade: '2099-12-31', tipoHabilitacao: 'DEFINITIVA', documentoConferido: true, qrConferidoVio: true, observacao: 'Documento e QR conferidos em teste.' };
   await chamar('POST', '/api/cnh/uidAna', { sessao: true, body: { ...conf, pdfSha256: sha256Hex(PDF), pdfVersao: 1 } });
   assert.equal((await enviar(ANA)).status, 201);
   assert.equal(registro('uidAna').documento.versao, 2);
@@ -477,6 +483,7 @@ test('pré-análise automática após upload: executa em background, compara nom
     nome: 'PESSOA FICTICIA TESTE',
     categoria: 'B',
     validade: '2030-11-18',
+    tipoHabilitacao: 'DEFINITIVA',
     documentoConferido: true,
     qrConferidoVio: true,
     observacao: 'Tentativa sem resolver divergência de identidade.',
@@ -497,10 +504,47 @@ test('pré-análise automática após upload: executa em background, compara nom
   assert.equal(fs_.docs.get('usuarios/uidBia').condutorValidado, true);
 });
 
+test('nome abreviado exige resolução manual e a aprovação mantém OCR e pareceres intactos', async () => {
+  await reiniciar([perfil('uidAna', 'ana@senacsp.edu.br', { nome: 'Pessoa Teste' })]);
+  assert.equal((await enviar(ANA)).status, 201);
+  await servicoDocumentos.aguardarPreAnalise('uidAna');
+  const anterior = structuredClone(registro('uidAna').preAnalise);
+  assert.equal(anterior.identidadeStatus, 'abreviado');
+  const conferencia = {
+    nome: 'Pessoa Ficticia Teste', categoria: 'B', tipoHabilitacao: 'DEFINITIVA', validade: '2099-12-31',
+    documentoConferido: true, qrConferidoVio: true, observacao: 'Conferência sintética em andamento.',
+    pdfSha256: sha256Hex(PDF), pdfVersao: 1
+  };
+  const salvar = body => chamar('POST', '/api/cnh/uidAna', { sessao: true, body });
+  const aprovar = () => chamar('POST', '/api/solicitacoes-motoristas/uidAna/decisao', { sessao: true, body: { decisao: 'aprovar' } });
+  const consultar = async () => (await (await chamar('GET', '/api/cnh', { sessao: true })).json()).itens[0];
+  const bloqueio = await salvar(conferencia);
+  assert.equal(bloqueio.status, 409);
+  assert.match((await bloqueio.json()).error, /Possível nome abreviado/);
+  assert.equal((await salvar({ ...conferencia, documentoConferido: false })).status, 200);
+  assert.equal((await consultar()).identidadeStatus, 'abreviado');
+  assert.equal((await aprovar()).status, 409);
+  const parecer = 'Identidade sintética confirmada manualmente.';
+  assert.equal((await salvar({ ...conferencia, divergenciaIdentidadeConfirmada: true, observacao: parecer })).status, 200);
+  assert.equal((await consultar()).aprovacaoVigente, false);
+  assert.equal((await aprovar()).status, 200);
+  const final = await consultar();
+  assert.equal(final.aprovacaoVigente, true);
+  assert.equal(final.divergenciaIdentidadeConfirmada, true);
+  assert.equal(final.observacao, parecer);
+  assert.deepEqual(final.preAnalise, anterior);
+  assert.deepEqual(registro('uidAna').preAnalise, anterior);
+  const eventos = [...fs_.docs.entries()].filter(([k]) => k.startsWith('cnh_eventos/')).map(([, v]) => v);
+  assert.ok(eventos.some(e => e.parecer === parecer && e.parecerAnterior.texto === conferencia.observacao));
+  const titular = await (await chamar('GET', '/api/motoristas/cnh/status', { token: ANA })).json();
+  assert.equal(titular.categoria, 'B');
+  assert.equal(titular.parecer, undefined);
+});
+
 test('exclusão pelo titular e pelo administrador; retenção não revoga aprovação já decidida', async () => {
   await reiniciar();
   assert.equal((await enviar(ANA)).status, 201);
-  const conf = { nome: 'Pessoa Ficticia Teste', categoria: 'B', validade: '2099-12-31', documentoConferido: true, qrConferidoVio: true, observacao: 'Documento e QR conferidos em teste.' };
+  const conf = { nome: 'Pessoa Ficticia Teste', categoria: 'B', validade: '2099-12-31', tipoHabilitacao: 'DEFINITIVA', documentoConferido: true, qrConferidoVio: true, observacao: 'Documento e QR conferidos em teste.' };
   await chamar('POST', '/api/cnh/uidAna', { sessao: true, body: { ...conf, pdfSha256: sha256Hex(PDF), pdfVersao: 1 } });
   assert.equal((await chamar('POST', '/api/solicitacoes-motoristas/uidAna/decisao', { sessao: true, body: { decisao: 'aprovar' } })).status, 200);
   // Administrador exclui após a decisão (política de retenção): exige motivo e é auditado.

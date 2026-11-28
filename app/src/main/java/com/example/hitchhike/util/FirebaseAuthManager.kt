@@ -96,6 +96,57 @@ class FirebaseAuthManager {
             }
     }
 
+    /**
+     * Conclui a redefinição de senha diretamente pelo aplicativo validando a política obrigatória
+     * de senha forte antes de chamar confirmPasswordReset no Firebase Authentication.
+     */
+    fun confirmarRedefinicaoSenha(
+        linkOuCodigo: String,
+        novaSenha: String,
+        confirmacao: String,
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val oobCode = PasswordValidator.extrairOobCode(linkOuCodigo)
+        if (oobCode == null) {
+            onError("Cole o link completo recebido no e-mail institucional ou o código oobCode válido.")
+            return
+        }
+        val resultado = PasswordValidator.avaliar(novaSenha, confirmacao)
+        if (!resultado.senhaForte) {
+            onError(
+                PasswordValidator.mensagemErro(novaSenha)
+                    ?: "A nova senha não atende a todos os requisitos obrigatórios."
+            )
+            return
+        }
+        if (!resultado.confirmacaoCorresponde) {
+            onError("As senhas não coincidem.")
+            return
+        }
+
+        auth.verifyPasswordResetCode(oobCode)
+            .addOnSuccessListener { emailConta ->
+                if (!emailConta.isNullOrBlank() && !InstitutionalEmailValidator.isValid(emailConta)) {
+                    onError("Este código não pertence a uma conta institucional autorizada.")
+                    return@addOnSuccessListener
+                }
+                auth.confirmPasswordReset(oobCode, novaSenha)
+                    .addOnSuccessListener {
+                        onSuccess(emailConta.orEmpty())
+                    }
+                    .addOnFailureListener { erro ->
+                        onError(
+                            erro.localizedMessage
+                                ?: "Não foi possível redefinir a senha. Solicite um novo e-mail."
+                        )
+                    }
+            }
+            .addOnFailureListener {
+                onError("Link ou código de redefinição inválido, expirado ou já utilizado. Solicite um novo e-mail.")
+            }
+    }
+
     // Consulta se o usuário confirmou o e-mail
     fun emailVerificado(): Boolean {
         return auth.currentUser?.isEmailVerified == true

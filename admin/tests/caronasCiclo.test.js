@@ -2,17 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { criarFirestoreFalso } from './helpers/firestoreFalso.js';
 import {
-  HORA, MINUTO, DIA, abreviarNome, avaliacaoRevelada, bloqueioFinanceiro, calcularReputacao,
+  HORA, MINUTO, DIA, abreviarNome, avaliacaoRevelada, calcularReputacao,
   caronaAceitaPagamento, exibicaoDeCarona, motoristaApto, passageiroElegivel, statusExibicao,
   transicaoPermitida
 } from '../caronasCiclo.js';
 import { criarServicoCaronas } from '../caronasApi.js';
+import { criarServicoDenuncias } from '../denuncias.js';
 
 const AGORA_BASE = Date.parse('2026-11-26T14:00:00.000Z');
 const SAIDA_FUTURA = AGORA_BASE + 2 * HORA;
 const CNH_VIGENTE_MS = AGORA_BASE + 30 * DIA;
 
-function criarAmbiente(docsIniciais = [], agoraInicial = AGORA_BASE) {
+function criarAmbiente(docsIniciais = [], agoraInicial = AGORA_BASE, dependencias = {}) {
   let relogio = agoraInicial;
   const fs = criarFirestoreFalso([
     ['usuarios/mot1', {
@@ -21,6 +22,8 @@ function criarAmbiente(docsIniciais = [], agoraInicial = AGORA_BASE) {
       status: 'ATIVO',
       papelAtivo: 'MOTORISTA',
       condutorValidado: true,
+      cnhTipoHabilitacao: 'DEFINITIVA',
+      cnhCategoria: 'B',
       cnhValidade: '2030-11-18',
       cnhValidadeFimMs: CNH_VIGENTE_MS,
       cnhRevisaoNecessaria: false
@@ -31,6 +34,8 @@ function criarAmbiente(docsIniciais = [], agoraInicial = AGORA_BASE) {
       status: 'ATIVO',
       papelAtivo: 'MOTORISTA',
       condutorValidado: true,
+      cnhTipoHabilitacao: 'DEFINITIVA',
+      cnhCategoria: 'B',
       cnhValidade: '2024-01-01',
       cnhValidadeFimMs: AGORA_BASE - DIA,
       cnhRevisaoNecessaria: false
@@ -69,7 +74,8 @@ function criarAmbiente(docsIniciais = [], agoraInicial = AGORA_BASE) {
   const servico = criarServicoCaronas({
     firestore: () => fs,
     agoraMs: () => relogio,
-    serverTimestamp: () => new Date(relogio)
+    serverTimestamp: () => new Date(relogio),
+    ...dependencias
   });
 
   return {
@@ -94,6 +100,15 @@ test('funções puras: statusExibicao, transições, abreviação de nomes e reg
   assert.equal(transicaoPermitida('CONCLUIDA', 'ABERTA'), false);
   assert.equal(transicaoPermitida('CANCELADA', 'ABERTA'), false);
 
+  const baseMot = { status: 'ATIVO', condutorValidado: true, cnhRevisaoNecessaria: false, cnhCategoria: 'B', cnhValidadeFimMs: CNH_VIGENTE_MS };
+  assert.equal(motoristaApto({ ...baseMot, cnhTipoHabilitacao: 'DEFINITIVA' }, AGORA_BASE), true);
+  assert.equal(motoristaApto({ ...baseMot }, AGORA_BASE), false, 'sem classificação nunca é apto');
+  assert.equal(motoristaApto({ ...baseMot, cnhTipoHabilitacao: 'NAO_IDENTIFICADA' }, AGORA_BASE), false);
+  assert.equal(motoristaApto({ ...baseMot, cnhTipoHabilitacao: 'PPD' }, AGORA_BASE), false);
+  for (const cnhCategoria of [undefined, 'AB', 'A', 'ACC', 'C', 'D', 'E', 'AE']) {
+    assert.equal(motoristaApto({ ...baseMot, cnhTipoHabilitacao: 'DEFINITIVA', cnhCategoria }, AGORA_BASE), false);
+  }
+
   // Registro antigo cujo horário passou sem início nunca vira CONCLUIDA automaticamente
   const saidaPassada2h = AGORA_BASE - 2 * HORA;
   assert.equal(
@@ -103,12 +118,106 @@ test('funções puras: statusExibicao, transições, abreviação de nomes e reg
   const saidaPassada8h = AGORA_BASE - 8 * HORA;
   assert.equal(
     statusExibicao({ status: 'ABERTA', saidaMs: saidaPassada8h, vagasDisponiveis: 2 }, AGORA_BASE),
-    'EXPIRADA'
+    'AGUARDANDO_INICIO'
   );
   assert.equal(
     statusExibicao({ status: 'ENCERRADA', saidaMs: saidaPassada8h, vagasDisponiveis: 0 }, AGORA_BASE),
     'EXPIRADA'
   );
+});
+
+test('servidor bloqueia pedidos na partida e permite iniciar até o limite de 15 minutos', async () => {
+  for (const ms of [-1, 0, 1, 15 * MINUTO, 15 * MINUTO + 1]) {
+    const amb = criarAmbiente([
+      ['caronas/prazo', { motoristaUid: 'mot1', dataHoraSaida: new Date(AGORA_BASE), status: 'ABERTA', vagasDisponiveis: 1 }],
+      ['solicitacoes_caronas/prazo_pass1', { caronaId: 'prazo', motoristaUid: 'mot1', passageiroUid: 'pass1', status: 'ACEITA' }]
+    ], AGORA_BASE + ms);
+    assert.equal((await amb.servico.situacao('pass2', 'prazo')).podeSolicitar, ms < 0);
+    assert.equal((await amb.servico.situacao('pass1', 'prazo')).podePagar, ms < 0);
+    if (ms <= 15 * MINUTO) {
+      assert.equal((await amb.servico.iniciar('mot1', 'prazo')).status, 'EM_ANDAMENTO');
+      assert.equal((await amb.servico.situacao('pass1', 'prazo')).podePagar, false);
+    } else {
+      await assert.rejects(() => amb.servico.iniciar('mot1', 'prazo'), e => e.codigo === 'CARONA_VENCIDA');
+    }
+  }
+});
+
+test('varredura expira as não iniciadas, agenda devoluções e preserva companheiros e histórico', async () => {
+  const carona = status => ({ motoristaUid: 'mot1', dataHoraSaida: new Date(AGORA_BASE), status, vagasDisponiveis: 1 });
+  const amb = criarAmbiente([
+    ['caronas/semPagamento', carona('ABERTA')], ['caronas/emAndamento', carona('EM_ANDAMENTO')],
+    ['caronas/concluida', carona('CONCLUIDA')],
+    ['caronas/checkoutFechado', carona('ABERTA')],
+    ['pagamentos/checkoutFechado', { caronaId: 'checkoutFechado', status: 'PENDENTE',
+      checkoutEncerradoEm: new Date(AGORA_BASE), checkoutSemPagamentoEm: new Date(AGORA_BASE + 15 * MINUTO + 1) }],
+    ['solicitacoes_caronas/semPagamento_pass1', { caronaId: 'semPagamento', motoristaUid: 'mot1', passageiroUid: 'pass1', status: 'PENDENTE' }],
+    ...['PENDENTE', 'EM_PROCESSAMENTO', 'APROVADO', 'DIVERGENTE'].flatMap(status => [
+      [`caronas/${status}`, carona('LOTADA')],
+      [`pagamentos/${status}`, { caronaId: status, solicitacaoId: `${status}_pass1`, passageiroUid: 'pass1', status }],
+      [`solicitacoes_caronas/${status}_pass1`, { caronaId: status, motoristaUid: 'mot1', passageiroUid: 'pass1', status: 'ACEITA' }]
+    ])
+  ], AGORA_BASE + 15 * MINUTO);
+  assert.deepEqual(await amb.servico.varrerExpiradas(2), { expiradas: 0 });
+  amb.avancar(1);
+  assert.deepEqual(await amb.servico.varrerExpiradas(2), { expiradas: 6 });
+  assert.equal(amb.fs.docs.get('solicitacoes_caronas/semPagamento_pass1').status, 'CANCELADA');
+  assert.equal(amb.fs.docs.get('caronas/semPagamento').status, 'EXPIRADA');
+  assert.equal(amb.fs.docs.get('caronas/checkoutFechado').status, 'EXPIRADA');
+  assert.equal(amb.fs.docs.get('pagamentos/checkoutFechado').status, 'PENDENTE');
+  for (const status of ['PENDENTE', 'EM_PROCESSAMENTO', 'APROVADO', 'DIVERGENTE']) {
+    assert.equal(amb.fs.docs.get(`caronas/${status}`).status, 'EXPIRADA');
+    assert.equal(amb.fs.docs.get(`pagamentos/${status}`).status, status);
+    const s = await amb.servico.situacao('pass1', status);
+    assert.equal(s.pagamento.id, status);
+    assert.equal(s.pagamento.status, status);
+    assert.equal(s.pagamento.reembolso.status, 'REEMBOLSO_PENDENTE');
+    assert.equal(s.podePagar, false);
+    assert.equal((await amb.servico.situacao('pass2', status)).pagamento, null);
+  }
+  amb.avancar(2 * DIA);
+  await amb.servico.varrerExpiradas();
+  assert.equal(amb.fs.docs.get('caronas/emAndamento').status, 'EM_ANDAMENTO');
+  assert.equal(amb.fs.docs.get('caronas/concluida').status, 'CONCLUIDA');
+});
+
+test('início antecipado encerra o checkout antes de transicionar e mantém o pagamento pendente', async () => {
+  const saida = AGORA_BASE + 10 * MINUTO;
+  const amb = criarAmbiente([
+    ['caronas/cedo', { motoristaUid: 'mot1', status: 'ABERTA', dataHoraSaida: new Date(saida), vagasDisponiveis: 1 }],
+    ['solicitacoes_caronas/cedo_pass1', { motoristaUid: 'mot1', caronaId: 'cedo', passageiroUid: 'pass1', status: 'ACEITA' }],
+    ['pagamentos/pedido', { caronaId: 'cedo', status: 'PENDENTE', mpPreferenceId: 'pref', checkoutVenceEm: new Date(saida) }]
+  ], AGORA_BASE, {
+    programarCheckout: async (p, fim) => {
+      assert.equal(p.id, 'pedido');
+      assert.equal(amb.fs.docs.get('caronas/cedo').status, 'ABERTA');
+      assert.equal(caronaAceitaPagamento(amb.fs.docs.get('caronas/cedo'), AGORA_BASE), false);
+      assert.equal(fim, AGORA_BASE);
+      amb.fs.docs.get('pagamentos/pedido').checkoutVenceEm = new Date(fim);
+      return true;
+    }
+  });
+  assert.equal((await amb.servico.iniciar('mot1', 'cedo')).status, 'EM_ANDAMENTO');
+  assert.equal(amb.fs.docs.get('pagamentos/pedido').status, 'PENDENTE');
+});
+
+test('início e cancelamento concorrentes produzem apenas um encerramento ou início', async () => {
+  const motivo = 'Motorista indisponível';
+  for (const cancelarPrimeiro of [true, false]) {
+    const amb = criarAmbiente([
+      ['caronas/disputa', { motoristaUid: 'mot1', dataHoraSaida: new Date(AGORA_BASE), status: 'ABERTA' }],
+      ['solicitacoes_caronas/disputa_pass1', { caronaId: 'disputa', motoristaUid: 'mot1', passageiroUid: 'pass1', status: 'ACEITA' }],
+      ['pagamentos/pag', { caronaId: 'disputa', status: 'APROVADO', totalCentavos: 3750 }]
+    ]);
+    const cancelar = () => amb.servico.cancelar('mot1', 'disputa', motivo);
+    const iniciar = () => amb.servico.iniciar('mot1', 'disputa');
+    const ordem = cancelarPrimeiro ? [cancelar, iniciar] : [iniciar, cancelar];
+    const resultados = await Promise.allSettled(ordem.map(acao => acao()));
+    assert.deepEqual(resultados.map(r => r.status), ['fulfilled', 'rejected']);
+    amb.avancar(16 * MINUTO);
+    assert.equal((await amb.servico.varrerExpiradas()).expiradas, 0);
+    assert.equal(Boolean(amb.fs.docs.get('pagamentos/pag').reembolso), cancelarPrimeiro);
+  }
 });
 
 test('aceite e decremento atômico de vagas, concorrência pela última vaga e bloqueio de motorista não apto', async () => {
@@ -186,7 +295,7 @@ test('aceite e decremento atômico de vagas, concorrência pela última vaga e b
   );
 });
 
-test('cancelamento de caronas online: autorização, preservação do histórico e bloqueios financeiros (PENDENTE, EM_PROCESSAMENTO, APROVADO)', async () => {
+test('cancelamento com motivo: autorização, pagamentos independentes e viagens iniciadas protegidas', async () => {
   const amb = criarAmbiente([
     ['caronas/cCancel', {
       id: 'cCancel',
@@ -215,43 +324,31 @@ test('cancelamento de caronas online: autorização, preservação do histórico
     }]
   ]);
 
-  // Terceiro não pode cancelar
-  await assert.rejects(
-    () => amb.servico.cancelar('pass1', 'cCancel'),
-    err => err.codigo === 'NAO_EH_MOTORISTA' && err.status === 403
-  );
-
-  // Bloqueio quando há checkout PENDENTE
-  amb.fs.docs.set('pagamentos/pag1', { id: 'pag1', caronaId: 'cCancel', status: 'PENDENTE' });
-  await assert.rejects(
-    () => amb.servico.cancelar('mot1', 'cCancel'),
-    err => err.codigo === 'CHECKOUT_ABERTO' && err.status === 409
-  );
-
-  // Bloqueio quando há pagamento EM_PROCESSAMENTO
-  amb.fs.docs.set('pagamentos/pag1', { id: 'pag1', caronaId: 'cCancel', status: 'EM_PROCESSAMENTO' });
-  await assert.rejects(
-    () => amb.servico.cancelar('mot1', 'cCancel'),
-    err => err.codigo === 'PAGAMENTO_EM_ANDAMENTO' && err.status === 409
-  );
-
-  // Bloqueio quando há pagamento APROVADO
-  amb.fs.docs.set('pagamentos/pag1', { id: 'pag1', caronaId: 'cCancel', status: 'APROVADO' });
-  await assert.rejects(
-    () => amb.servico.cancelar('mot1', 'cCancel'),
-    err => err.codigo === 'PAGAMENTO_APROVADO' && err.status === 409
-  );
-
-  // Se o pagamento foi RECUSADO ou CANCELADO, o cancelamento é permitido e o registro financeiro é preservado
-  amb.fs.docs.set('pagamentos/pag1', { id: 'pag1', caronaId: 'cCancel', status: 'RECUSADO' });
-  const res = await amb.servico.cancelar('mot1', 'cCancel');
-  assert.equal(res.status, 'CANCELADA');
-  assert.equal(res.solicitacoesCanceladas, 2);
+  const motivo = 'Motorista indisponível';
+  await assert.rejects(() => amb.servico.cancelar('pass1', 'cCancel', motivo), err => err.codigo === 'NAO_EH_MOTORISTA');
+  await assert.rejects(() => amb.servico.cancelar('mot1', 'cCancel', 'x'), err => err.codigo === 'MOTIVO_INVALIDO');
+  const semPagamento = amb.fs.docs.get('caronas/cCancel');
+  amb.fs.docs.set('caronas/semCobranca', { ...semPagamento });
+  assert.equal((await amb.servico.cancelar('mot1', 'semCobranca', motivo)).status, 'CANCELADA');
+  for (const [i, status] of ['PENDENTE', 'EM_PROCESSAMENTO', 'APROVADO', 'RECUSADO'].entries()) {
+    amb.fs.docs.set('pagamentos/pag' + i, { caronaId: 'cCancel', status, totalCentavos: 3750 });
+  }
+  const res = await amb.servico.cancelar('mot1', 'cCancel', motivo);
+  assert.deepEqual(res, { status: 'CANCELADA', solicitacoesCanceladas: 2 });
   assert.equal(amb.fs.docs.get('caronas/cCancel').status, 'CANCELADA');
-  assert.equal(amb.fs.docs.get('solicitacoes_caronas/cCancel_pass1').status, 'CANCELADA');
+  assert.equal(amb.fs.docs.get('caronas/cCancel').motivoCancelamento, undefined);
+  assert.equal((await amb.servico.situacao('pass1', 'cCancel')).motivoEncerramento, motivo);
+  assert.equal((await amb.servico.situacao('mot2', 'cCancel')).motivoEncerramento, undefined);
   assert.equal(amb.fs.docs.get('solicitacoes_caronas/cCancel_pass1').statusAnterior, 'ACEITA');
-  assert.equal(amb.fs.docs.has('pagamentos/pag1'), true, 'registro financeiro preservado');
+  for (const i of [0, 1, 2]) assert.equal(amb.fs.docs.get('pagamentos/pag' + i).reembolso.status, 'REEMBOLSO_PENDENTE');
+  assert.equal(amb.fs.docs.get('pagamentos/pag3').reembolso, undefined);
   assert.equal(caronaAceitaPagamento(amb.fs.docs.get('caronas/cCancel'), amb.agora()), false);
+  await assert.rejects(() => amb.servico.iniciar('mot1', 'cCancel'), err => err.codigo === 'TRANSICAO_INVALIDA');
+  amb.fs.docs.set('caronas/andamento', { ...semPagamento, status: 'EM_ANDAMENTO' });
+  amb.fs.docs.set('caronas/finalizada', { ...semPagamento, status: 'CONCLUIDA' });
+  for (const id of ['andamento', 'finalizada']) {
+    await assert.rejects(() => amb.servico.cancelar('mot1', id, motivo), err => err.codigo === 'TRANSICAO_INVALIDA');
+  }
 });
 
 test('ciclo completo da viagem, privacidade por etapa, avaliações às cegas e cálculo de reputação', async () => {
@@ -264,7 +361,7 @@ test('ciclo completo da viagem, privacidade por etapa, avaliações às cegas e 
       dataHoraSaida: new Date(SAIDA_FUTURA),
       vagasTotais: 2,
       vagasDisponiveis: 2,
-      valor: 10,
+      valor: 0,
       status: 'ABERTA'
     }],
     ['solicitacoes_caronas/cViagem_pass1', {
@@ -376,8 +473,11 @@ test('ciclo completo da viagem, privacidade por etapa, avaliações às cegas e 
   );
 
   // Passageiro avalia motorista com nota 5: como o motorista ainda não avaliou e não passaram 48h, fica oculta!
-  const av1 = await amb.servico.avaliar('pass1', { caronaId: 'cViagem', avaliadoUid: 'mot1', nota: 5 });
+  const avaliacao = { caronaId: 'cViagem', avaliadoUid: 'mot1', nota: 5 };
+  await assert.rejects(() => amb.servico.avaliar('pass1', { ...avaliacao, comentario: 'á'.repeat(501) }), { status: 400 });
+  const av1 = await amb.servico.avaliar('pass1', { ...avaliacao, comentario: '  Ótima\u202E viagem  ' });
   assert.equal(av1.revelada, false);
+  assert.deepEqual(await amb.servico.avaliacoesPublicadas('mot1'), { avaliacoes: [] });
 
   // Avaliação duplicada bloqueada
   await assert.rejects(
@@ -395,6 +495,7 @@ test('ciclo completo da viagem, privacidade por etapa, avaliações às cegas e 
   // Quando o motorista também avalia o passageiro (nota 4), ambas as avaliações do par são reveladas imediatamente
   const av2 = await amb.servico.avaliar('mot1', { caronaId: 'cViagem', avaliadoUid: 'pass1', nota: 4 });
   assert.equal(av2.revelada, true);
+  assert.deepEqual(await amb.servico.avaliacoesPublicadas('mot1'), { avaliacoes: [{ nota: 5, comentario: 'Ótima viagem' }] });
 
   const repMot = await amb.servico.minhaReputacao('mot1');
   assert.equal(repMot.media, 5);
@@ -406,6 +507,90 @@ test('ciclo completo da viagem, privacidade por etapa, avaliações às cegas e 
   assert.equal(repPass.quantidade, 1);
   assert.equal(repPass.viagens, 1);
   assert.equal(repPass.viagensComoPassageiro, 1);
+});
+
+test('carona paga exige confirmação por reserva e permite remover só o passageiro sem cobrança', async () => {
+  const reserva = passageiroUid => ({ caronaId: 'paga', motoristaUid: 'mot1', passageiroUid, status: 'ACEITA' });
+  const ledger = (passageiroUid, status) => ({
+    ...reserva(passageiroUid), solicitacaoId: 'paga_' + passageiroUid, status, mpPaymentId: passageiroUid === 'pass1' ? '51' : '52'
+  });
+  const amb = criarAmbiente([
+    ['caronas/paga', { motoristaUid: 'mot1', status: 'LOTADA', valor: 22, vagasTotais: 2,
+      vagasDisponiveis: 0, dataHoraSaida: new Date(AGORA_BASE + MINUTO) }],
+    ['solicitacoes_caronas/paga_pass1', reserva('pass1')],
+    ['solicitacoes_caronas/paga_pass2', reserva('pass2')],
+    ['pagamentos/confirmado', ledger('pass1', 'APROVADO')],
+    ['pagamentos/pendente', ledger('pass2', 'EM_PROCESSAMENTO')]
+  ]);
+  const { servico, fs } = amb;
+  const motorista = await servico.situacao('mot1', 'paga');
+  assert.deepEqual(motorista.reservasFinanceiras.map(r => [r.uid, r.nome, r.status, r.podeRemover]), [
+    ['pass1', 'Passageiro 1', 'APROVADO', false],
+    ['pass2', 'Passageiro 2', 'EM_PROCESSAMENTO', false]
+  ]);
+  assert.equal(motorista.acoes.iniciar, false);
+  assert.deepEqual((await servico.situacao('pass1', 'paga')).reservasFinanceiras, []);
+  await assert.rejects(() => servico.iniciar('mot1', 'paga'), { codigo: 'PAGAMENTO_PENDENTE' });
+  await assert.rejects(() => servico.removerReservaNaoPaga('pass2', 'paga', 'pass1'), { status: 403 });
+  for (const uid of ['pass1', 'pass2']) {
+    await assert.rejects(() => servico.removerReservaNaoPaga('mot1', 'paga', uid), { codigo: 'RESERVA_FINANCEIRA' });
+  }
+  fs.docs.set('pagamentos/pendente', ledger('pass2', 'RECUSADO'));
+  assert.deepEqual(await servico.removerReservaNaoPaga('mot1', 'paga', 'pass2'), { status: 'CANCELADA', vagasDisponiveis: 1 });
+  assert.equal(fs.docs.get('solicitacoes_caronas/paga_pass1').status, 'ACEITA');
+  assert.equal(fs.docs.get('pagamentos/confirmado').status, 'APROVADO');
+  assert.equal((await servico.iniciar('mot1', 'paga')).status, 'EM_ANDAMENTO');
+});
+
+test('denúncias privadas exigem vínculo, rejeitam abuso e mantêm histórico de moderação', async () => {
+  const doc = i => [
+    [`caronas/relato${i}`, { motoristaUid: 'mot1', origem: 'Origem de teste', status: 'ABERTA' }],
+    [`solicitacoes_caronas/relato${i}_pass1`, {
+      caronaId: 'relato' + i, motoristaUid: 'mot1', passageiroUid: 'pass1',
+      status: i === 2 ? 'CANCELADA' : 'ACEITA', statusAnterior: 'ACEITA'
+    }],
+    [`solicitacoes_caronas/relato${i}_pass2`, {
+      caronaId: 'relato' + i, motoristaUid: 'mot1', passageiroUid: 'pass2', status: 'PENDENTE'
+    }]
+  ];
+  const amb = criarAmbiente(Array.from({ length: 7 }, (_, i) => doc(i)).flat());
+  const { servico, fs } = amb;
+  const moderacao = criarServicoDenuncias({ banco: () => fs, agoraMs: amb.agora });
+  const relato = { denunciadoUid: 'mot1', categoria: 'DIRECAO', descricao: '  Condução\u202E relatada  ' };
+  for (const status of ['ABERTA', 'LOTADA', 'EM_ANDAMENTO', 'EXPIRADA', 'CANCELADA']) {
+    fs.docs.get('caronas/relato0').status = status;
+    assert.deepEqual((await servico.situacao('pass1', 'relato0')).alvosDenuncia, []);
+    await assert.rejects(() => servico.denunciar('pass1', 'relato0', relato), { codigo: 'CARONA_NAO_CONCLUIDA' });
+  }
+  fs.docs.get('caronas/relato0').status = 'CONCLUIDA';
+  assert.equal((await servico.situacao('pass1', 'relato0')).acoes.avaliar, false);
+  for (const uid of ['intruso', 'pass2']) {
+    await assert.rejects(() => servico.denunciar(uid, 'relato0', relato), { codigo: 'SEM_VINCULO' });
+  }
+  await assert.rejects(() => servico.denunciar('mot1', 'relato0', relato), { codigo: 'AUTODENUNCIA' });
+  await assert.rejects(() => servico.denunciar('pass1', 'relato0', { ...relato, denunciadoUid: 'pass2' }), { codigo: 'SEM_VINCULO' });
+  await assert.rejects(() => servico.denunciar('pass1', 'relato0', { ...relato, categoria: ['DIRECAO'] }), { codigo: 'CATEGORIA_INVALIDA' });
+  await assert.rejects(() => servico.denunciar('pass1', 'relato0', { ...relato, descricao: ' ' }), { status: 400 });
+  const criada = await servico.denunciar('pass1', 'relato0', relato);
+  await assert.rejects(() => servico.denunciar('pass1', 'relato0', relato), { codigo: 'DENUNCIA_DUPLICADA' });
+  await servico.denunciar('mot1', 'relato0', { ...relato, denunciadoUid: 'pass1' });
+  for (let i = 1; i <= 6; i++) fs.docs.get('caronas/relato' + i).status = 'CONCLUIDA';
+  await assert.rejects(() => servico.denunciar('pass1', 'relato2', relato), { codigo: 'SEM_VINCULO' });
+  for (const i of [1, 3, 4, 5]) await servico.denunciar('pass1', 'relato' + i, relato);
+  await assert.rejects(() => servico.denunciar('pass1', 'relato6', relato), { codigo: 'LIMITE_DENUNCIAS' });
+  amb.avancar(DIA);
+  await servico.denunciar('pass1', 'relato6', relato);
+  await assert.rejects(() => moderacao.analisar(criada.id, { status: 'RESOLVIDA', parecer: '' }, 'admin1'), { status: 400 });
+  await moderacao.analisar(criada.id, { status: 'EM_ANALISE', parecer: 'Em revisão' }, 'admin1');
+  await moderacao.analisar(criada.id, { status: 'RESOLVIDA', parecer: 'Análise registrada' }, 'admin2');
+  const lista = await moderacao.listar({ status: 'RESOLVIDA', categoria: 'DIRECAO', busca: 'condução' });
+  assert.deepEqual(lista.denuncias.map(p => p.id), [criada.id]);
+  const detalhe = await moderacao.detalhe(criada.id);
+  assert.equal(detalhe.descricao, 'Condução relatada');
+  assert.equal(detalhe.carona.origem, 'Origem de teste');
+  assert.equal(detalhe.responsavel, 'admin2');
+  assert.deepEqual(detalhe.historico.map(h => h.status).sort(), ['EM_ANALISE', 'RESOLVIDA']);
+  assert.equal(fs.docs.get('usuarios/mot1').status, 'ATIVO');
 });
 
 test('avaliação às cegas unilateral é revelada automaticamente após 48 horas da conclusão confirmada', async () => {

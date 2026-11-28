@@ -7,9 +7,37 @@ const MP_API = 'https://api.mercadopago.com';
 const MP_AUTH = 'https://auth.mercadopago.com.br/authorization';
 const VALIDADE_STATE_MS = 10 * 60 * 1000;
 const MARGEM_RENOVACAO_MS = 5 * 60 * 1000;
+const ID_MP = /^[1-9]\d{0,19}$/;
+const ERROS = {
+  metodo_invalido: [405, 'Método não permitido.'],
+  oauth_nao_configurado: [503, 'O vínculo de teste ainda não está configurado no servidor.'],
+  codigo_invalido: [400, 'O Mercado Pago não enviou um código válido. Inicie novamente pelo aplicativo.'],
+  state_invalido: [400, 'O retorno da autorização é inválido. Inicie novamente pelo aplicativo.'],
+  state_expirado: [400, 'A autorização expirou. Inicie novamente pelo aplicativo.'],
+  state_utilizado: [400, 'Este retorno não corresponde à autorização já processada. Inicie novamente pelo aplicativo.'],
+  autorizacao_cancelada: [400, 'A autorização foi cancelada ou recusada no Mercado Pago. Volte ao aplicativo para tentar novamente.'],
+  autorizacao_recusada: [400, 'O Mercado Pago recusou a autorização. Inicie novamente pelo aplicativo.'],
+  concessao_invalida: [400, 'O Mercado Pago recusou o código ou a configuração de retorno. Inicie novamente pelo aplicativo.'],
+  cliente_recusado: [502, 'O Mercado Pago recusou a configuração OAuth do servidor. Procure o suporte.'],
+  producao_bloqueada: [403, 'O Mercado Pago não confirmou credenciais de sandbox. Use uma conta de motorista de teste autorizada.'],
+  conta_nao_autorizada: [403, 'Esta conta do Mercado Pago não está autorizada para o vínculo de teste.'],
+  identidade_nao_confirmada: [502, 'Não foi possível confirmar a identidade da conta de teste no Mercado Pago.'],
+  resposta_invalida: [502, 'O Mercado Pago retornou credenciais incompletas. Tente novamente pelo aplicativo.'],
+  mp_indisponivel: [502, 'O Mercado Pago está temporariamente indisponível. Volte ao aplicativo e tente novamente.'],
+  erro_interno: [500, 'Não foi possível salvar o vínculo. Tente novamente pelo aplicativo.']
+};
 
-function falhar(status, mensagem, codigo) {
+function falhar(codigo) {
+  const [status, mensagem] = ERROS[codigo];
   throw Object.assign(new Error(mensagem), { status, codigo });
+}
+
+const codigoSeguro = erro => Object.hasOwn(ERROS, erro?.codigo) ? erro.codigo : 'erro_interno';
+const idMp = id => (typeof id === 'string' || Number.isSafeInteger(id)) && ID_MP.test(String(id)) ? String(id) : null;
+
+function idsMotoristas(valor) {
+  const ids = (valor || '').split(',').map(id => id.trim());
+  return ids.every(id => ID_MP.test(id)) ? ids : [];
 }
 
 function json(res, status, dados) {
@@ -18,7 +46,7 @@ function json(res, status, dados) {
 }
 
 function pagina(res, status, titulo, texto) {
-  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
   res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hitchhike</title><h3>${titulo}</h3><p>${texto}</p>`);
 }
 
@@ -57,21 +85,46 @@ export function criarOauthMercadoPago(deps = {}) {
       clientId: process.env.MERCADOPAGO_CLIENT_ID || '',
       clientSecret: process.env.MERCADOPAGO_CLIENT_SECRET || '',
       redirectUri: process.env.MERCADOPAGO_REDIRECT_URI || '',
-      chave: lerChaveCifra(process.env.MERCADOPAGO_TOKEN_KEY || '')
+      chave: lerChaveCifra(process.env.MERCADOPAGO_TOKEN_KEY || ''),
+      motoristasTeste: idsMotoristas(process.env.MERCADOPAGO_OAUTH_TEST_DRIVER_IDS)
     }),
     fetch: (...args) => globalThis.fetch(...args),
     agora: () => new Date(),
+    registrar: (etapa, codigo) => console.warn(`[Mercado Pago OAuth] ${etapa}: ${codigo}`),
     banco: null, // DatabaseSync; por padrão usa o SQLite do servidor (carregado sob demanda)
     ...deps
   };
 
   let pronto = null;
+  const renovacoes = new Map();
+
+  function transacao(conexao, executar) {
+    conexao.exec('BEGIN IMMEDIATE');
+    try {
+      const resultado = executar();
+      conexao.exec('COMMIT');
+      return resultado;
+    } catch (erro) {
+      conexao.exec('ROLLBACK');
+      throw erro;
+    }
+  }
+
   async function sqlite() {
     if (!pronto) {
       pronto = (async () => {
         const conexao = d.banco || (await import('./db.js')).db;
-        conexao.exec(`CREATE TABLE IF NOT EXISTS mp_contas(uid TEXT PRIMARY KEY, collector_id TEXT NOT NULL, access_cifrado TEXT NOT NULL, refresh_cifrado TEXT NOT NULL, expira_em INTEGER NOT NULL, atualizado_em TEXT NOT NULL);
+        transacao(conexao, () => {
+          conexao.exec(`CREATE TABLE IF NOT EXISTS mp_contas(uid TEXT PRIMARY KEY, collector_id TEXT NOT NULL, access_cifrado TEXT NOT NULL, refresh_cifrado TEXT NOT NULL, expira_em INTEGER NOT NULL, atualizado_em TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT NULL, expira INTEGER NOT NULL);`);
+          const camposConta = conexao.prepare('PRAGMA table_info(mp_contas)').all();
+          if (!camposConta.some(c => c.name === 'sandbox_verificado')) {
+            conexao.exec('ALTER TABLE mp_contas ADD COLUMN sandbox_verificado INTEGER NOT NULL DEFAULT 0');
+          }
+          const camposState = conexao.prepare('PRAGMA table_info(mp_oauth_states)').all();
+          if (!camposState.some(c => c.name === 'codigo_hash')) conexao.exec('ALTER TABLE mp_oauth_states ADD COLUMN codigo_hash TEXT');
+          if (!camposState.some(c => c.name === 'resultado')) conexao.exec('ALTER TABLE mp_oauth_states ADD COLUMN resultado TEXT');
+        });
         return conexao;
       })();
     }
@@ -80,39 +133,60 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
 
   function configuracao() {
     const c = d.config();
-    if (!c.clientId || !c.clientSecret || !/^https:\/\/[^\s]+$/.test(c.redirectUri) || !c.chave) {
-      falhar(503, 'Vínculo com o Mercado Pago não configurado.', 'oauth_nao_configurado');
+    if (!c.clientId || !c.clientSecret || !/^https:\/\/[^\s]+$/.test(c.redirectUri) || !c.chave || !c.motoristasTeste?.length) {
+      falhar('oauth_nao_configurado');
     }
     return c;
   }
 
-  async function chamarToken(corpo) {
+  async function consultarMp(caminho, opcoes) {
     let resposta;
     try {
-      resposta = await d.fetch(`${MP_API}/oauth/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(corpo),
-        signal: AbortSignal.timeout(15000)
-      });
+      resposta = await d.fetch(`${MP_API}${caminho}`, { ...opcoes, signal: AbortSignal.timeout(15000), redirect: 'error' });
     } catch {
-      falhar(502, 'Mercado Pago indisponível. Tente novamente.', 'mp_indisponivel');
+      falhar('mp_indisponivel');
     }
+    if (resposta.status >= 500 || resposta.status === 429) falhar('mp_indisponivel');
     let dados = null;
     try { dados = await resposta.json(); } catch { /* corpo inválido */ }
-    if (resposta.status >= 500 || resposta.status === 429) falhar(502, 'Mercado Pago indisponível. Tente novamente.', 'mp_indisponivel');
-    if (!resposta.ok || typeof dados?.access_token !== 'string' || typeof dados?.refresh_token !== 'string') {
-      falhar(400, 'O Mercado Pago recusou a autorização.', 'autorizacao_recusada');
+    return { ok: resposta.ok, dados };
+  }
+
+  async function chamarToken(corpo, c, contaEsperada = null) {
+    const { ok, dados } = await consultarMp('/oauth/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(corpo)
+    });
+    if (!ok) {
+      if (dados?.error === 'invalid_grant') falhar('concessao_invalida');
+      if (['invalid_client', 'unauthorized_client'].includes(dados?.error)) falhar('cliente_recusado');
+      falhar('autorizacao_recusada');
     }
-    if (dados.live_mode === true) falhar(400, 'Credenciais de produção não são aceitas nesta etapa de testes.', 'producao_bloqueada');
-    return dados;
+    const tokenSandbox = typeof dados?.access_token === 'string' && dados.access_token.startsWith('TEST-');
+    const sandboxConfirmado = dados?.live_mode === false || (dados?.live_mode === undefined && tokenSandbox);
+    if (!sandboxConfirmado) falhar('producao_bloqueada');
+    if (typeof dados.access_token !== 'string' || !dados.access_token.trim() ||
+        typeof dados.refresh_token !== 'string' || !dados.refresh_token.trim() ||
+        !Number.isSafeInteger(dados.expires_in) || dados.expires_in <= 0 ||
+        !Number.isSafeInteger(d.agora().getTime() + dados.expires_in * 1000)) {
+      falhar('resposta_invalida');
+    }
+    const collectorId = idMp(dados.user_id);
+    if (!collectorId || !c.motoristasTeste.includes(collectorId)) falhar('conta_nao_autorizada');
+    if (contaEsperada && contaEsperada !== collectorId) falhar('identidade_nao_confirmada');
+    const perfil = await consultarMp('/users/me', {
+      method: 'GET', headers: { Authorization: `Bearer ${dados.access_token}`, Accept: 'application/json' }
+    });
+    if (!perfil.ok || idMp(perfil.dados?.id) !== collectorId) falhar('identidade_nao_confirmada');
+    return { ...dados, collectorId };
   }
 
   async function iniciar(uid) {
     const c = configuracao();
     const conexao = await sqlite();
     const agora = d.agora().getTime();
-    conexao.prepare('DELETE FROM mp_oauth_states WHERE expira < ?').run(agora);
+    conexao.prepare('DELETE FROM mp_oauth_states WHERE expira <= ?').run(agora);
     const state = randomBytes(32).toString('hex');
     conexao.prepare('INSERT INTO mp_oauth_states(hash,uid,expira) VALUES(?,?,?)').run(sha256(state), uid, agora + VALIDADE_STATE_MS);
     const url = new URL(MP_AUTH);
@@ -125,99 +199,152 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
   }
 
   /** Conclui a autorização. Falhas lançam erro com `codigo`; nunca incluem tokens. */
-  async function concluir(code, state) {
-    const c = configuracao();
-    if (typeof code !== 'string' || !/^[A-Za-z0-9._-]{4,512}$/.test(code)) falhar(400, 'Autorização inválida.', 'codigo_invalido');
-    if (typeof state !== 'string' || !/^[a-f0-9]{64}$/.test(state)) falhar(400, 'Autorização inválida.', 'state_invalido');
+  async function concluir(code, state, cancelada = false) {
+    if (!cancelada && (typeof code !== 'string' || !/^[A-Za-z0-9._-]{4,512}$/.test(code))) falhar('codigo_invalido');
+    if (typeof state !== 'string' || !/^[a-f0-9]{64}$/.test(state)) falhar('state_invalido');
     const conexao = await sqlite();
     const agora = d.agora().getTime();
-    const registro = conexao.prepare('SELECT uid, expira FROM mp_oauth_states WHERE hash = ?').get(sha256(state));
-    conexao.prepare('DELETE FROM mp_oauth_states WHERE hash = ?').run(sha256(state)); // uso único
-    if (!registro || registro.expira < agora) falhar(400, 'A autorização expirou. Inicie novamente pelo aplicativo.', 'state_expirado');
-    const dados = await chamarToken({
-      grant_type: 'authorization_code',
-      client_id: c.clientId,
-      client_secret: c.clientSecret,
-      code,
-      redirect_uri: c.redirectUri
-    });
-    const collectorId = String(dados.user_id ?? '');
-    if (!/^\d{1,20}$/.test(collectorId)) falhar(400, 'O Mercado Pago recusou a autorização.', 'autorizacao_recusada');
-    const expiraEm = agora + (Number.isFinite(dados.expires_in) ? dados.expires_in : 15552000) * 1000;
-    conexao.prepare(`INSERT INTO mp_contas(uid,collector_id,access_cifrado,refresh_cifrado,expira_em,atualizado_em) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(uid) DO UPDATE SET collector_id=excluded.collector_id, access_cifrado=excluded.access_cifrado, refresh_cifrado=excluded.refresh_cifrado, expira_em=excluded.expira_em, atualizado_em=excluded.atualizado_em`)
-      .run(registro.uid, collectorId, cifrar(dados.access_token, c.chave), cifrar(dados.refresh_token, c.chave), expiraEm, d.agora().toISOString());
-    return { uid: registro.uid };
+    const hash = sha256(state);
+    const codigoHash = cancelada ? null : sha256(code);
+    const registro = conexao.prepare(`UPDATE mp_oauth_states SET codigo_hash = ?, resultado = 'processando'
+      WHERE hash = ? AND expira > ? AND resultado IS NULL RETURNING uid`).get(codigoHash, hash, agora);
+    if (!registro) {
+      const anterior = conexao.prepare('SELECT uid, expira, codigo_hash, resultado FROM mp_oauth_states WHERE hash = ?').get(hash);
+      if (!anterior || anterior.expira <= agora) falhar('state_expirado');
+      if (anterior.codigo_hash !== codigoHash) falhar('state_utilizado');
+      if (anterior.resultado === 'concluido') return { uid: anterior.uid };
+      if (anterior.resultado === 'processando') return { pendente: true };
+      falhar(codigoSeguro({ codigo: anterior.resultado }));
+    }
+    try {
+      if (cancelada) falhar('autorizacao_cancelada');
+      const c = configuracao();
+      const dados = await chamarToken({
+        grant_type: 'authorization_code',
+        client_id: c.clientId,
+        client_secret: c.clientSecret,
+        code,
+        redirect_uri: c.redirectUri,
+        test_token: 'true'
+      }, c);
+      const expiraEm = agora + dados.expires_in * 1000;
+      if (expiraEm <= d.agora().getTime()) falhar('resposta_invalida');
+      transacao(conexao, () => {
+        const alterado = conexao.prepare(`UPDATE mp_oauth_states SET resultado = 'concluido'
+          WHERE hash = ? AND resultado = 'processando'`).run(hash);
+        if (!alterado.changes) falhar('state_expirado');
+        conexao.prepare(`INSERT INTO mp_contas(uid,collector_id,access_cifrado,refresh_cifrado,expira_em,atualizado_em,sandbox_verificado) VALUES(?,?,?,?,?,?,1)
+          ON CONFLICT(uid) DO UPDATE SET collector_id=excluded.collector_id, access_cifrado=excluded.access_cifrado,
+          refresh_cifrado=excluded.refresh_cifrado, expira_em=excluded.expira_em, atualizado_em=excluded.atualizado_em, sandbox_verificado=1`)
+          .run(registro.uid, dados.collectorId, cifrar(dados.access_token, c.chave), cifrar(dados.refresh_token, c.chave), expiraEm, d.agora().toISOString());
+      });
+      return { uid: registro.uid };
+    } catch (erro) {
+      conexao.prepare(`UPDATE mp_oauth_states SET resultado = ? WHERE hash = ? AND resultado = 'processando'`)
+        .run(codigoSeguro(erro), hash);
+      throw erro;
+    }
+  }
+
+  function contaVerificada(conexao, uid, c) {
+    const linha = conexao.prepare('SELECT * FROM mp_contas WHERE uid = ? AND sandbox_verificado = 1').get(uid);
+    return linha && c.motoristasTeste.includes(linha.collector_id) ? linha : null;
+  }
+
+  async function estadoVinculo(uid) {
+    const c = configuracao();
+    const conexao = await sqlite();
+    const agora = d.agora().getTime();
+    const conta = contaVerificada(conexao, uid, c);
+    const vinculado = Boolean(conta && conta.expira_em > agora);
+    const state = vinculado ? null : conexao.prepare(`SELECT resultado FROM mp_oauth_states
+      WHERE uid = ? AND expira > ? ORDER BY expira DESC, rowid DESC LIMIT 1`).get(uid, agora);
+    return { vinculado, autorizacaoEmAndamento: Boolean(state && (state.resultado === null || state.resultado === 'processando')) };
   }
 
   async function vinculado(uid) {
-    const conexao = await sqlite();
-    return Boolean(conexao.prepare('SELECT 1 FROM mp_contas WHERE uid = ?').get(uid));
+    return (await estadoVinculo(uid)).vinculado;
   }
 
-  /** Token do motorista (renova se estiver perto de expirar). Retorna null se não houver vínculo. */
-  async function obterContaMotorista(uid) {
-    const c = configuracao();
-    const conexao = await sqlite();
-    const linha = conexao.prepare('SELECT * FROM mp_contas WHERE uid = ?').get(uid);
-    if (!linha) return null;
-    let accessToken = decifrar(linha.access_cifrado, c.chave);
-    let expiraEm = linha.expira_em;
-    if (expiraEm - d.agora().getTime() < MARGEM_RENOVACAO_MS) {
+  async function renovar(conexao, uid, linha, c) {
+    try {
+      const agora = d.agora().getTime();
+      // A renovação documentada usa o refresh token rotativo e herda o ambiente do grant original.
       const dados = await chamarToken({
         grant_type: 'refresh_token',
         client_id: c.clientId,
         client_secret: c.clientSecret,
         refresh_token: decifrar(linha.refresh_cifrado, c.chave)
-      });
-      accessToken = dados.access_token;
-      expiraEm = d.agora().getTime() + (Number.isFinite(dados.expires_in) ? dados.expires_in : 15552000) * 1000;
-      conexao.prepare('UPDATE mp_contas SET access_cifrado=?, refresh_cifrado=?, expira_em=?, atualizado_em=? WHERE uid=?')
-        .run(cifrar(accessToken, c.chave), cifrar(dados.refresh_token, c.chave), expiraEm, d.agora().toISOString(), uid);
+      }, c, linha.collector_id);
+      const expiraEm = agora + dados.expires_in * 1000;
+      if (expiraEm <= d.agora().getTime()) falhar('resposta_invalida');
+      const atualizada = conexao.prepare(`UPDATE mp_contas SET access_cifrado=?, refresh_cifrado=?, expira_em=?, atualizado_em=?
+        WHERE uid=? AND refresh_cifrado=?`)
+        .run(cifrar(dados.access_token, c.chave), cifrar(dados.refresh_token, c.chave), expiraEm, d.agora().toISOString(), uid, linha.refresh_cifrado);
+      if (atualizada.changes) return { accessToken: dados.access_token, collectorId: linha.collector_id };
+      const atual = contaVerificada(conexao, uid, configuracao());
+      return atual && atual.expira_em > d.agora().getTime()
+        ? { accessToken: decifrar(atual.access_cifrado, c.chave), collectorId: atual.collector_id } : null;
+    } catch (erro) {
+      d.registrar('renovacao', codigoSeguro(erro));
+      throw erro;
     }
-    return { accessToken, collectorId: linha.collector_id };
+  }
+
+  /** Token do motorista (renova se estiver perto de expirar). Retorna null se não houver vínculo validado. */
+  async function obterContaMotorista(uid) {
+    const c = configuracao();
+    const conexao = await sqlite();
+    const linha = contaVerificada(conexao, uid, c);
+    if (!linha) return null;
+    if (linha.expira_em - d.agora().getTime() >= MARGEM_RENOVACAO_MS) {
+      return { accessToken: decifrar(linha.access_cifrado, c.chave), collectorId: linha.collector_id };
+    }
+    if (!renovacoes.has(uid)) renovacoes.set(uid, renovar(conexao, uid, linha, c).finally(() => renovacoes.delete(uid)));
+    return renovacoes.get(uid);
   }
 
   async function desvincular(uid) {
     const conexao = await sqlite();
-    conexao.prepare('DELETE FROM mp_contas WHERE uid = ?').run(uid);
+    transacao(conexao, () => {
+      conexao.prepare('DELETE FROM mp_contas WHERE uid = ?').run(uid);
+      conexao.prepare('DELETE FROM mp_oauth_states WHERE uid = ?').run(uid);
+    });
   }
 
   /** Rotas /api/mercadopago/oauth/*. `autenticar(req)` devolve o uid do Firebase. */
   async function tratar(req, res, url, autenticar) {
     const caminho = url.pathname;
     if (caminho === '/api/mercadopago/oauth/iniciar') {
-      if (req.method !== 'POST') falhar(405, 'Método não permitido.');
+      if (req.method !== 'POST') falhar('metodo_invalido');
       const uid = await autenticar(req);
       json(res, 200, { authUrl: await iniciar(uid) });
     } else if (caminho === '/api/mercadopago/oauth/status') {
-      if (req.method !== 'GET') falhar(405, 'Método não permitido.');
+      if (req.method !== 'GET') falhar('metodo_invalido');
       const uid = await autenticar(req);
       json(res, 200, {
-        vinculado: await vinculado(uid),
+        ...(await estadoVinculo(uid)),
         splitAtivo: d.splitAtivo ? d.splitAtivo() : process.env.MERCADOPAGO_SPLIT_ENABLED === 'true'
       });
     } else if (caminho === '/api/mercadopago/oauth/desvincular') {
-      if (req.method !== 'POST') falhar(405, 'Método não permitido.');
+      if (req.method !== 'POST') falhar('metodo_invalido');
       const uid = await autenticar(req);
       await desvincular(uid);
       json(res, 200, { vinculado: false });
     } else if (caminho === '/api/mercadopago/oauth/callback') {
-      if (req.method !== 'GET') falhar(405, 'Método não permitido.');
-      if (url.searchParams.get('error')) {
-        pagina(res, 400, 'Vínculo não concluído', 'A autorização foi cancelada ou recusada. Volte ao aplicativo Hitchhike e tente novamente.');
-        return true;
-      }
+      if (req.method !== 'GET') falhar('metodo_invalido');
       try {
-        await concluir(url.searchParams.get('code'), url.searchParams.get('state'));
-        pagina(res, 200, 'Mercado Pago vinculado', 'Conta vinculada com sucesso. Volte ao aplicativo Hitchhike.');
-      } catch (erro) {
-        if (!erro.status) {
-          console.error(`Falha inesperada no vínculo Mercado Pago (${erro.name}).`);
-          pagina(res, 500, 'Vínculo não concluído', 'Erro interno. Tente novamente.');
+        const resultado = await concluir(url.searchParams.get('code'), url.searchParams.get('state'), url.searchParams.has('error'));
+        if (resultado.pendente) {
+          pagina(res, 202, 'Vínculo em verificação', 'A autorização está em processamento. Volte ao Hitchhike para acompanhar o vínculo.');
         } else {
-          pagina(res, erro.status === 503 ? 503 : 400, 'Vínculo não concluído', 'Não foi possível concluir a autorização. Volte ao aplicativo e tente novamente.');
+          pagina(res, 200, 'Mercado Pago vinculado', 'Conta vinculada com sucesso. Volte ao aplicativo Hitchhike.');
         }
+      } catch (erro) {
+        const codigo = codigoSeguro(erro);
+        const [status, mensagem] = ERROS[codigo];
+        d.registrar('callback', codigo);
+        pagina(res, status, 'Vínculo não concluído', mensagem);
       }
     } else {
       return false;

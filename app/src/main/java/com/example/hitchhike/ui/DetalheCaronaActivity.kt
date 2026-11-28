@@ -2,9 +2,13 @@ package com.example.hitchhike.ui
 
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputFilter
+import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.TextView
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AlertDialog
@@ -12,16 +16,19 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.lifecycle.lifecycleScope
 import com.example.hitchhike.R
+import com.example.hitchhike.data.AcaoCheckout
 import com.example.hitchhike.data.AvaliacaoFirestoreRepository
 import com.example.hitchhike.data.CaronaFirestore
 import com.example.hitchhike.data.CaronaFirestoreRepository
 import com.example.hitchhike.data.CaronaRepository
 import com.example.hitchhike.data.CaronaStatusExibicao
 import com.example.hitchhike.data.CaronasBackendRepository
-import com.example.hitchhike.data.FalhaPagamento
+import com.example.hitchhike.data.EstadoReembolso
 import com.example.hitchhike.data.PagamentoException
+import com.example.hitchhike.data.ModoCheckout
 import com.example.hitchhike.data.PagamentoRepository
 import com.example.hitchhike.data.PrivacidadeNome
+import com.example.hitchhike.data.ReembolsoPagamento
 import com.example.hitchhike.data.ReputacaoTexto
 import com.example.hitchhike.data.SessionManager
 import com.example.hitchhike.data.Situacao
@@ -32,6 +39,8 @@ import com.example.hitchhike.data.UsuarioRepository
 import com.example.hitchhike.databinding.ActivityDetalheCaronaBinding
 import com.example.hitchhike.util.DateTimeFormat
 import com.google.firebase.auth.FirebaseAuth
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
 import java.math.RoundingMode
@@ -52,7 +61,9 @@ class DetalheCaronaActivity : AppCompatActivity() {
     private var caronaOnline: CaronaFirestore? = null
     private val pagamentoRepository = PagamentoRepository()
     private var pagamentoId: String? = null
+    private var checkoutEmAbertura = false
     private var aguardandoRetornoCheckout = false
+    private var prazoPartida: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -157,6 +168,7 @@ class DetalheCaronaActivity : AppCompatActivity() {
     }
 
     private fun ocultarAcoesOnline() {
+        prazoPartida?.cancel()
         binding.btnSolicitar.visibility = View.GONE
         binding.btnIniciar.visibility = View.GONE
         binding.btnConcluir.visibility = View.GONE
@@ -168,6 +180,9 @@ class DetalheCaronaActivity : AppCompatActivity() {
         binding.btnPagarMp.visibility = View.GONE
         binding.btnSimularPagamento.visibility = View.GONE
         binding.btnAtualizarPagamento.visibility = View.GONE
+        binding.btnDenunciar.visibility = View.GONE
+        binding.listaFinanceira.visibility = View.GONE
+        binding.tvStatusPagamento.visibility = View.GONE
         binding.tvBloqueio.visibility = View.GONE
         binding.cardVeiculo.visibility = View.GONE
         binding.tvReputacaoMotorista.visibility = View.GONE
@@ -242,7 +257,20 @@ class DetalheCaronaActivity : AppCompatActivity() {
                 modelos = modelosRep
             )
             binding.tvReputacaoMotorista.visibility = View.VISIBLE
+            binding.tvReputacaoMotorista.append(" · " + getString(R.string.viagens_realizadas_resumo, repMotorista.viagens))
+            binding.tvReputacaoMotorista.append("\n" + getString(R.string.avaliacoes_publicadas))
+            binding.tvReputacaoMotorista.setOnClickListener {
+                CaronaComunitariaDialog.avaliacoes(this, lifecycleScope, caronasBackendRepository, carona.motoristaUid)
+            }
         }
+        val denunciaDisponivel = situacao.podeDenunciar
+        binding.btnDenunciar.visibility = if (denunciaDisponivel) View.VISIBLE else View.GONE
+        binding.btnDenunciar.setOnClickListener {
+            if (denunciaDisponivel) {
+                CaronaComunitariaDialog.denunciar(this, lifecycleScope, caronasBackendRepository, carona.id, situacao.alvosDenuncia)
+            }
+        }
+        exibirReservasFinanceiras(carona.id, situacao.reservasFinanceiras)
 
         // Veículo (modelo, cor e placa): só é retornado pelo backend para passageiro ACEITO durante a viagem
         val veiculo = situacao.veiculo
@@ -258,13 +286,9 @@ class DetalheCaronaActivity : AppCompatActivity() {
             binding.cardVeiculo.visibility = View.GONE
         }
 
-        // Mensagens informativas de bloqueio (ex: janela de 30 min para iniciar ou pagamento bloqueando cancelamento)
-        val mensagensBloqueio = listOfNotNull(
-            situacao.bloqueios["iniciar"],
-            situacao.bloqueios["cancelar"]
-        ).filter { it.isNotBlank() }
-        if (mensagensBloqueio.isNotEmpty() && dono) {
-            binding.tvBloqueio.text = mensagensBloqueio.joinToString("\n")
+        val informacao = situacao.motivoEncerramento ?: situacao.bloqueios["iniciar"].takeIf { dono }
+        if (!informacao.isNullOrBlank()) {
+            binding.tvBloqueio.text = informacao
             binding.tvBloqueio.visibility = View.VISIBLE
         } else {
             binding.tvBloqueio.visibility = View.GONE
@@ -302,8 +326,35 @@ class DetalheCaronaActivity : AppCompatActivity() {
             }
         } else {
             val statusPedido = situacao.minhaSolicitacao?.status
-            val podeNovaSolicitacao =
-                statusExibicao == StatusCarona.ABERTA.name && carona.vagasDisponiveis > 0
+            val podeNovaSolicitacao = situacao.podeSolicitar && situacao.prazoPartidaRestanteMs > 0
+            val acaoCheckout = situacao.acaoCheckout()
+            prazoPartida?.cancel()
+            if (podeNovaSolicitacao || acaoCheckout != null) {
+                prazoPartida = lifecycleScope.launch {
+                    val intervalo = minOf(situacao.prazoPartidaRestanteMs, 15_000L)
+                    delay(intervalo)
+                    if (intervalo == situacao.prazoPartidaRestanteMs) {
+                        binding.btnSolicitar.visibility = View.GONE
+                        ocultarBotoesDePagamento()
+                    } else {
+                        caronasBackendRepository.situacao(carona.id).fold(
+                            onSuccess = { aplicarSituacaoBackend(carona, it, dono = false) },
+                            onFailure = {
+                                binding.btnSolicitar.visibility = View.GONE
+                                ocultarBotoesDePagamento()
+                            }
+                        )
+                    }
+                }
+            }
+            situacao.pagamento?.let {
+                pagamentoId = it.id
+                exibirStatusPagamento(it.status, it.reembolso, it.modoCheckout)
+            }
+            if (pagamentoId != null) {
+                binding.btnAtualizarPagamento.visibility = View.VISIBLE
+                binding.btnAtualizarPagamento.setOnClickListener { atualizarStatusPagamento() }
+            }
 
             when (statusPedido) {
                 null -> {
@@ -321,22 +372,19 @@ class DetalheCaronaActivity : AppCompatActivity() {
                     }
                 }
                 "ACEITA" -> {
-                    val aceitaPagamento = statusExibicao in setOf(
-                        StatusCarona.ABERTA.name,
-                        StatusCarona.LOTADA.name,
-                        StatusCarona.AGUARDANDO_INICIO.name,
-                        StatusCarona.EM_ANDAMENTO.name
-                    )
-                    if (aceitaPagamento) {
+                    if (acaoCheckout != null) {
+                        binding.btnPagarMp.setText(when (acaoCheckout) {
+                            AcaoCheckout.PAGAR -> R.string.action_pagar_mp_teste
+                            AcaoCheckout.RETOMAR -> R.string.action_retomar_checkout
+                            AcaoCheckout.VERIFICAR_NOVA_TENTATIVA -> R.string.action_verificar_novo_checkout
+                        })
                         binding.btnPagarMp.visibility = View.VISIBLE
-                        binding.btnPagarMp.isEnabled = true
+                        binding.btnPagarMp.isEnabled = !checkoutEmAbertura && !aguardandoRetornoCheckout
                         binding.btnPagarMp.setOnClickListener { iniciarCheckoutMercadoPago(carona.id) }
-                        binding.btnSimularPagamento.visibility = View.VISIBLE
+                        binding.btnSimularPagamento.visibility = if (acaoCheckout == AcaoCheckout.PAGAR) View.VISIBLE else View.GONE
                         binding.btnSimularPagamento.setOnClickListener { mostrarPagamentoSimulado(carona.valor) }
-                        binding.btnAtualizarPagamento.setOnClickListener { atualizarStatusPagamento() }
-                        if (pagamentoId != null) {
-                            binding.btnAtualizarPagamento.visibility = View.VISIBLE
-                        }
+                    } else {
+                        ocultarBotoesDePagamento()
                     }
 
                     val elegivelConfirmado = statusExibicao == StatusCarona.CONCLUIDA.name &&
@@ -608,14 +656,33 @@ class DetalheCaronaActivity : AppCompatActivity() {
     private fun cancelar() {
         val idOnline = caronaFirestoreId
         if (idOnline != null) {
-            AlertDialog.Builder(this)
+            val motivo = EditText(this).apply {
+                hint = getString(R.string.cancelamento_motivo)
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                filters = arrayOf(InputFilter.LengthFilter(300))
+            }
+            val campo = FrameLayout(this).apply {
+                val margem = (24 * resources.displayMetrics.density).toInt()
+                setPadding(margem, 0, margem, 0)
+                addView(motivo, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+            }
+            val dialogo = AlertDialog.Builder(this)
                 .setTitle(R.string.dialog_cancelar_titulo)
                 .setMessage(R.string.dialog_cancelar_mensagem)
+                .setView(campo)
                 .setNegativeButton(R.string.action_voltar_dialogo, null)
-                .setPositiveButton(R.string.action_confirmar) { _, _ ->
+                .setPositiveButton(R.string.action_confirmar, null)
+                .show()
+            dialogo.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                    val justificativa = motivo.text.toString().trim()
+                    if (justificativa.length < 5) {
+                        motivo.error = getString(R.string.cancelamento_motivo_invalido)
+                        return@setOnClickListener
+                    }
+                    dialogo.dismiss()
                     binding.btnCancelar.isEnabled = false
                     lifecycleScope.launch {
-                        caronasBackendRepository.cancelar(idOnline).fold(
+                        caronasBackendRepository.cancelar(idOnline, justificativa).fold(
                             onSuccess = {
                                 Toast.makeText(
                                     this@DetalheCaronaActivity,
@@ -634,8 +701,7 @@ class DetalheCaronaActivity : AppCompatActivity() {
                             }
                         )
                     }
-                }
-                .show()
+            }
             return
         }
 
@@ -663,11 +729,13 @@ class DetalheCaronaActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_PAGAMENTO_ID, pagamentoId)
+        outState.putBoolean(STATE_RETORNO_CHECKOUT, aguardandoRetornoCheckout)
     }
 
     override fun onRestoreInstanceState(savedInstanceState: Bundle) {
         super.onRestoreInstanceState(savedInstanceState)
         pagamentoId = savedInstanceState.getString(STATE_PAGAMENTO_ID)
+        aguardandoRetornoCheckout = savedInstanceState.getBoolean(STATE_RETORNO_CHECKOUT)
     }
 
     override fun onResume() {
@@ -675,29 +743,92 @@ class DetalheCaronaActivity : AppCompatActivity() {
         if (aguardandoRetornoCheckout && pagamentoId != null) {
             aguardandoRetornoCheckout = false
             atualizarStatusPagamento()
+        } else if (caronaOnline != null) {
+            carregarOnline()
         }
+    }
+
+    override fun onStop() {
+        prazoPartida?.cancel()
+        super.onStop()
     }
 
     private fun mensagemFalhaPagamento(erro: Throwable): String =
         (erro as? PagamentoException)?.message
             ?: getString(R.string.erro_campos_obrigatorios)
 
+    private fun exibirReservasFinanceiras(
+        caronaId: String,
+        reservas: List<com.example.hitchhike.data.ReservaFinanceira>
+    ) {
+        val lista = binding.listaFinanceira
+        lista.removeAllViews()
+        lista.visibility = if (reservas.isEmpty()) View.GONE else View.VISIBLE
+        if (reservas.isEmpty()) return
+        lista.addView(TextView(this).apply { setText(R.string.reservas_financeiras_titulo) })
+        for (reserva in reservas) {
+            val situacao = when (reserva.status) {
+                "APROVADO" -> R.string.reserva_pagamento_confirmado
+                "PENDENTE", "EM_PROCESSAMENTO" -> R.string.reserva_pagamento_pendente
+                "DIVERGENTE" -> R.string.reserva_pagamento_conferencia
+                "RECUSADO", "CANCELADO", "PREFERENCIA_EXPIRADA" -> R.string.reserva_pagamento_encerrado
+                else -> R.string.reserva_aguardando_pagamento
+            }
+            val reembolso = when (reserva.reembolso?.status) {
+                EstadoReembolso.REEMBOLSO_PENDENTE -> R.string.reembolso_pendente
+                EstadoReembolso.REEMBOLSO_EM_PROCESSAMENTO -> R.string.reembolso_processando
+                EstadoReembolso.REEMBOLSADO -> R.string.reembolso_confirmado
+                EstadoReembolso.REEMBOLSO_FALHOU -> R.string.reembolso_falhou
+                null -> null
+            }
+            lista.addView(TextView(this).apply {
+                text = getString(R.string.reserva_financeira_linha, reserva.nome, getString(situacao)) +
+                    (reembolso?.let { "\n" + getString(it) } ?: "")
+            })
+            if (reserva.podeRemover) lista.addView(com.google.android.material.button.MaterialButton(this).apply {
+                setText(R.string.reserva_remover)
+                setOnClickListener {
+                    val botao = this
+                    AlertDialog.Builder(this@DetalheCaronaActivity).setTitle(R.string.reserva_remover)
+                        .setMessage(R.string.reserva_remover_confirmar)
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.action_confirmar) { _, _ ->
+                            botao.isEnabled = false
+                            lifecycleScope.launch {
+                                caronasBackendRepository.removerReservaNaoPaga(caronaId, reserva.uid).onFailure {
+                                    Toast.makeText(this@DetalheCaronaActivity,
+                                        CaronasUiHelper.mensagemErro(this@DetalheCaronaActivity, it), Toast.LENGTH_LONG).show()
+                                }
+                                carregarOnline()
+                            }
+                        }.show()
+                }
+            })
+        }
+    }
+
     private fun iniciarCheckoutMercadoPago(caronaId: String) {
+        if (checkoutEmAbertura || aguardandoRetornoCheckout) return
+        checkoutEmAbertura = true
+        prazoPartida?.cancel()
         binding.btnPagarMp.isEnabled = false
         Toast.makeText(this, R.string.pagamento_abrindo, Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
-            pagamentoRepository.criarPreferencia(caronaId).fold(
+            val resultado = pagamentoRepository.criarPreferencia(caronaId)
+            checkoutEmAbertura = false
+            resultado.fold(
                 onSuccess = { pref ->
-                    binding.btnPagarMp.isEnabled = true
                     pagamentoId = pref.pagamentoId
                     aguardandoRetornoCheckout = true
                     binding.btnAtualizarPagamento.visibility = View.VISIBLE
-                    exibirStatusPagamento("PENDENTE")
+                    binding.btnAtualizarPagamento.setOnClickListener { atualizarStatusPagamento() }
+                    exibirStatusPagamento("PREFERENCIA_CRIADA", modoCheckout = pref.modoCheckout)
                     try {
-                        CustomTabsIntent.Builder().build()
+                        CustomTabsIntent.Builder().setSendToExternalDefaultHandlerEnabled(false).build()
                             .launchUrl(this@DetalheCaronaActivity, Uri.parse(pref.checkoutUrl))
                     } catch (e: Exception) {
                         aguardandoRetornoCheckout = false
+                        carregarOnline()
                         Toast.makeText(
                             this@DetalheCaronaActivity,
                             "Nenhum navegador disponível para abrir o checkout.",
@@ -706,10 +837,7 @@ class DetalheCaronaActivity : AppCompatActivity() {
                     }
                 },
                 onFailure = { erro ->
-                    binding.btnPagarMp.isEnabled = true
-                    if ((erro as? PagamentoException)?.falha == FalhaPagamento.DUPLICADO) {
-                        binding.btnPagarMp.isEnabled = false
-                    }
+                    carregarOnline()
                     Toast.makeText(
                         this@DetalheCaronaActivity,
                         mensagemFalhaPagamento(erro),
@@ -725,7 +853,10 @@ class DetalheCaronaActivity : AppCompatActivity() {
         binding.btnAtualizarPagamento.isEnabled = false
         lifecycleScope.launch {
             pagamentoRepository.consultarStatus(id).fold(
-                onSuccess = { exibirStatusPagamento(it.status) },
+                onSuccess = {
+                    exibirStatusPagamento(it.status, it.reembolso, it.modoCheckout)
+                    carregarOnline()
+                },
                 onFailure = {
                     Toast.makeText(
                         this@DetalheCaronaActivity,
@@ -738,16 +869,50 @@ class DetalheCaronaActivity : AppCompatActivity() {
         }
     }
 
-    private fun exibirStatusPagamento(status: String) {
+    private fun exibirStatusPagamento(status: String, reembolso: ReembolsoPagamento? = null, modoCheckout: ModoCheckout? = null) {
         val texto = when (status) {
+            "PREFERENCIA_CRIADA" -> R.string.pagamento_preferencia_criada
+            "PREFERENCIA_EXPIRADA" -> R.string.pagamento_preferencia_expirada
             "APROVADO" -> R.string.pagamento_status_aprovado
             "RECUSADO" -> R.string.pagamento_status_recusado
+            "EM_PROCESSAMENTO" -> R.string.pagamento_status_em_processamento
+            "CANCELADO" -> R.string.pagamento_status_cancelado
             "DIVERGENTE" -> R.string.pagamento_status_divergente
             else -> R.string.pagamento_status_pendente
         }
-        binding.tvStatusPagamento.setText(texto)
+        val linhas = mutableListOf(getString(texto))
+        when (modoCheckout) {
+            ModoCheckout.TESTE_COM_SPLIT -> linhas.add(getString(R.string.pagamento_modo_com_split))
+            ModoCheckout.TESTE_SEM_SPLIT -> linhas.add(getString(R.string.pagamento_modo_sem_split))
+            null -> Unit
+        }
+        if (reembolso != null) {
+            val rotulo = when (reembolso.status) {
+                EstadoReembolso.REEMBOLSO_PENDENTE -> R.string.reembolso_pendente
+                EstadoReembolso.REEMBOLSO_EM_PROCESSAMENTO -> R.string.reembolso_processando
+                EstadoReembolso.REEMBOLSADO -> R.string.reembolso_confirmado
+                EstadoReembolso.REEMBOLSO_FALHOU -> R.string.reembolso_falhou
+            }
+            linhas.add(getString(rotulo))
+            val moeda = NumberFormat.getCurrencyInstance(Locale("pt", "BR"))
+            if (status == "APROVADO") {
+                reembolso.valorPrevistoCentavos?.let {
+                    linhas.add(getString(R.string.reembolso_valor_integral, moeda.format(BigDecimal.valueOf(it, 2))))
+                }
+            }
+            if (reembolso.valorDevolvidoCentavos > 0) {
+                linhas.add(getString(R.string.reembolso_valor_confirmado, moeda.format(BigDecimal.valueOf(reembolso.valorDevolvidoCentavos, 2))))
+            }
+        }
+        binding.btnAtualizarPagamento.setText(if (reembolso != null) R.string.action_atualizar_reembolso else R.string.action_atualizar_pagamento)
+        binding.tvStatusPagamento.text = linhas.joinToString("\n")
         binding.tvStatusPagamento.visibility = View.VISIBLE
-        if (status == "APROVADO") binding.btnPagarMp.isEnabled = false
+        if (status != "RECUSADO" && status != "CANCELADO") ocultarBotoesDePagamento()
+    }
+
+    private fun ocultarBotoesDePagamento() {
+        binding.btnPagarMp.visibility = View.GONE
+        binding.btnSimularPagamento.visibility = View.GONE
     }
 
     private fun mostrarPagamentoSimulado(valorCarona: Double) {
@@ -785,6 +950,7 @@ class DetalheCaronaActivity : AppCompatActivity() {
         const val EXTRA_CARONA_ID = "carona_id"
         const val EXTRA_CARONA_FIRESTORE_ID = "carona_firestore_id"
         private const val STATE_PAGAMENTO_ID = "pagamento_id"
+        private const val STATE_RETORNO_CHECKOUT = "retorno_checkout"
     }
 
     private fun carregarPedidosOnline(

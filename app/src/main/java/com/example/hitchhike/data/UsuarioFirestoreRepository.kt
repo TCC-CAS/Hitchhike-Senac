@@ -67,6 +67,8 @@ class UsuarioFirestoreRepository {
                             documento.getBoolean("condutorValidado") == true
                             ).toString(),
                     "cnhValidade" to documento.getString("cnhValidade").orEmpty(),
+                    "cnhTipoHabilitacao" to documento.getString("cnhTipoHabilitacao").orEmpty(),
+                    "cnhCategoria" to documento.getString("cnhCategoria").orEmpty(),
                     "cnhRevisaoNecessaria" to (
                             documento.getBoolean("cnhRevisaoNecessaria") == true
                             ).toString()
@@ -122,7 +124,9 @@ class UsuarioFirestoreRepository {
                     papelAtivo = PapelUsuario.MOTORISTA.name,
                     cnhValidade = doc.getString("cnhValidade"),
                     cnhRevisaoNecessaria = doc.getBoolean("cnhRevisaoNecessaria") == true,
-                    exigirPapelMotorista = false
+                    exigirPapelMotorista = false,
+                    tipoHabilitacao = doc.getString("cnhTipoHabilitacao"),
+                    categoriaCnh = doc.getString("cnhCategoria")
                 )
                 if (!elegibilidade.apto) {
                     onError(ElegibilidadeMotorista.mensagemBloqueio(elegibilidade.estado))
