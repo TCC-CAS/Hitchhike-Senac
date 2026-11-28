@@ -30,6 +30,7 @@ export const server=http.createServer(async(req,res)=>{
  res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
  try{
  const url=new URL(req.url,'http://localhost');const path=url.pathname;
+  if(req.method==='GET'&&path==='/healthz'){db.prepare('SELECT 1').get();json(res,200,{ok:true});return;}
   /* Pagamentos de teste: autenticação Firebase ou assinatura do webhook, tratadas no módulo (sem cookie administrativo). */
   if((path.startsWith('/api/pagamentos/')||path.startsWith('/api/mercadopago/'))&&await tratarPagamentos(req,res,url))return;
   /* CNH enviada pelo motorista (app Android): autenticação por Firebase ID Token tratada no módulo; sem cookie administrativo. */
@@ -104,7 +105,9 @@ export const server=http.createServer(async(req,res)=>{
  }catch(e){if(!e.status)console.error('Falha no servidor:',e.message);json(res,e.status||500,{error:e.status?e.message:'Erro interno. Tente novamente.'});}
 });
 if(process.argv[1]===fileURLToPath(import.meta.url)){
- avisarConfiguracaoCnh();void garantirPoliticaSenhaServidor();iniciarControleCnh();
+ avisarConfiguracaoCnh();
+ if (process.env.HITCHHIKE_BACKGROUND_ENABLED !== 'false') {
+ void garantirPoliticaSenhaServidor();iniciarControleCnh();
  let varreduraEmCurso=false;
  const varrer=async()=>{
   if(varreduraEmCurso)return;
@@ -119,5 +122,7 @@ if(process.argv[1]===fileURLToPath(import.meta.url)){
   }finally{varreduraEmCurso=false;}
  };
  setTimeout(varrer,5000).unref();setInterval(varrer,60000).unref();
- server.listen(Number(process.env.PORT||3000),'127.0.0.1',()=>console.log(`Hitchhike: http://localhost:${process.env.PORT||3000}`));
+ }
+ const host=process.env.HOST||'127.0.0.1';
+ server.listen(Number(process.env.PORT||3000),host,()=>console.log('Hitchhike: servidor iniciado.'));
 }
