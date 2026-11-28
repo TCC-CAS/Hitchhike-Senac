@@ -79,6 +79,12 @@ export function decifrar(registro, chave) {
   return Buffer.concat([decifra.update(Buffer.from(dados, 'base64')), decifra.final()]).toString('utf8');
 }
 
+/** Credencial interna emitida somente após verificar o grant, a lista autorizada e o titular. */
+export function contaOAuthTesteVerificada(conta) {
+  return conta?.sandboxVerificado === true && Boolean(idMp(conta.collectorId))
+    && typeof conta.accessToken === 'string' && conta.accessToken.trim().length > 0;
+}
+
 export function criarOauthMercadoPago(deps = {}) {
   const d = {
     config: () => ({
@@ -281,10 +287,10 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
       const atualizada = conexao.prepare(`UPDATE mp_contas SET access_cifrado=?, refresh_cifrado=?, expira_em=?, atualizado_em=?
         WHERE uid=? AND refresh_cifrado=?`)
         .run(cifrar(dados.access_token, c.chave), cifrar(dados.refresh_token, c.chave), expiraEm, d.agora().toISOString(), uid, linha.refresh_cifrado);
-      if (atualizada.changes) return { accessToken: dados.access_token, collectorId: linha.collector_id };
+      if (atualizada.changes) return { accessToken: dados.access_token, collectorId: linha.collector_id, sandboxVerificado: true };
       const atual = contaVerificada(conexao, uid, configuracao());
       return atual && atual.expira_em > d.agora().getTime()
-        ? { accessToken: decifrar(atual.access_cifrado, c.chave), collectorId: atual.collector_id } : null;
+        ? { accessToken: decifrar(atual.access_cifrado, c.chave), collectorId: atual.collector_id, sandboxVerificado: true } : null;
     } catch (erro) {
       d.registrar('renovacao', codigoSeguro(erro));
       throw erro;
@@ -298,7 +304,7 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
     const linha = contaVerificada(conexao, uid, c);
     if (!linha) return null;
     if (linha.expira_em - d.agora().getTime() >= MARGEM_RENOVACAO_MS) {
-      return { accessToken: decifrar(linha.access_cifrado, c.chave), collectorId: linha.collector_id };
+      return { accessToken: decifrar(linha.access_cifrado, c.chave), collectorId: linha.collector_id, sandboxVerificado: true };
     }
     if (!renovacoes.has(uid)) renovacoes.set(uid, renovar(conexao, uid, linha, c).finally(() => renovacoes.delete(uid)));
     return renovacoes.get(uid);

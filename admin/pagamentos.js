@@ -7,7 +7,7 @@ import { getAuth } from 'firebase-admin/auth';
 import { FieldPath } from 'firebase-admin/firestore';
 import { obterFirestore } from './firebaseMotoristas.js';
 import { calcularSplit, conferirRepasse, lerTarifaEstimadaBp, meiosDoSplit, meioSplitConfere } from './split.js';
-import { criarOauthMercadoPago } from './mercadopagoOauth.js';
+import { criarOauthMercadoPago, contaOAuthTesteVerificada } from './mercadopagoOauth.js';
 import { caronaAceitaPagamento, caronaPrazoDeInicioEncerrado, millis, pagamentoQueBloqueiaCheckout,
   preferenciaSemCobranca, statusPagamentoExibicao } from './caronasCiclo.js';
 import { agendarReembolso, criarProcessadorReembolsos, reembolsoPublico, reservaRemovida } from './reembolsos.js';
@@ -132,6 +132,7 @@ export function criarTratadorPagamentos(deps = {}) {
       reembolsoPagamentoIds: idsTeste(process.env.MERCADOPAGO_REFUND_PAYMENT_IDS),
       // Split 1:1: DESLIGADO por padrão. Só ativa com MERCADOPAGO_SPLIT_ENABLED=true.
       splitAtivo: process.env.MERCADOPAGO_SPLIT_ENABLED === 'true',
+      urlCheckoutSplit: process.env.MERCADOPAGO_SPLIT_CHECKOUT_URL || 'sandbox_init_point',
       // Tarifa Mercado Pago ESTIMADA (%). Sem valor configurado o split não é habilitado.
       tarifaBp: lerTarifaEstimadaBp(process.env.MERCADOPAGO_TARIFA_PIX_PERCENT || ''),
       tarifaCartaoBp: lerTarifaEstimadaBp(process.env.MERCADOPAGO_TARIFA_CARTAO_PERCENT || ''),
@@ -164,7 +165,7 @@ export function criarTratadorPagamentos(deps = {}) {
 
   async function tokenDoSplit(p) {
     const conta = await oauth.obterContaMotorista(p.motoristaUid);
-    return conta?.collectorId === p.mpCollectorId && conta?.accessToken?.startsWith('TEST-') ? conta.accessToken : '';
+    return contaOAuthTesteVerificada(conta) && conta.collectorId === p.mpCollectorId ? conta.accessToken : '';
   }
 
   async function mercadoPago(caminho, { method = 'GET', body, chaveIdempotencia, token } = {}) {
@@ -385,9 +386,11 @@ export function criarTratadorPagamentos(deps = {}) {
         if (p.demonstracaoMetodo && (config.meioDemonstracao !== p.demonstracaoMetodo
           || config.compradoresSplit?.get(p.passageiroUid) !== p.mpPayerId
           || !config.testeCompradores?.includes(p.mpPayerId) || !config.testeVendedores?.includes(coletor))) return null;
+        const campoSplit = p.splitCheckoutUrl || config.urlCheckoutSplit || 'sandbox_init_point';
+        if (p.split === true && !['init_point', 'sandbox_init_point'].includes(campoSplit)) return null;
         const url = p.split === true
           ? p.splitPreferenciaConfirmada === true && pref.marketplace_fee === reais(p.marketplaceFeeCentavos)
-            && urlCheckoutMp(pref.sandbox_init_point, p.mpPreferenceId, 'sandbox_init_point')
+            && urlCheckoutMp(pref[campoSplit], p.mpPreferenceId, campoSplit)
           : urlCheckoutMp(pref[config.urlCheckout], p.mpPreferenceId, config.urlCheckout);
         return url ? { url, fim } : null;
       }
@@ -612,6 +615,10 @@ export function criarTratadorPagamentos(deps = {}) {
     // Split 1:1 (desligado por padrão): usa a conta OAuth do motorista e marketplace_fee.
     let split = null;
     if (config.splitAtivo) {
+      const campoCheckout = config.urlCheckoutSplit || 'sandbox_init_point';
+      if (!['init_point', 'sandbox_init_point'].includes(campoCheckout)) {
+        falhar(503, 'Configure uma URL de checkout válida para o split.');
+      }
       const metodo = config.metodoSplit || 'PIX';
       const meios = meiosDoSplit(metodo);
       if (!meios || (metodo === 'PIX' && config.restringirPix !== true)) falhar(503, 'Configure um meio de teste válido para o split.');
@@ -624,7 +631,7 @@ export function criarTratadorPagamentos(deps = {}) {
       if (!comprador || !config.testeCompradores.includes(comprador)) falhar(403, 'Este passageiro não está autorizado para o teste de split.');
       const conta = await oauth.obterContaMotorista(dadosCarona.motoristaUid);
       if (!conta) falhar(409, 'O motorista ainda não vinculou a conta do Mercado Pago.');
-      if (!idMp(conta.collectorId) || !conta.accessToken?.startsWith('TEST-') || comprador === conta.collectorId) {
+      if (!contaOAuthTesteVerificada(conta) || comprador === conta.collectorId) {
         falhar(403, 'O split exige contas de teste distintas e uma credencial sandbox do motorista.');
       }
       const calculo = calcularSplit({ baseCentavos: valores.baseCentavos, taxaCentavos: valores.taxaCentavos, tarifaBp });
@@ -633,7 +640,7 @@ export function criarTratadorPagamentos(deps = {}) {
       if (!titular.ok || idMp(titular.dados?.id) !== conta.collectorId) {
         falhar(403, 'Não foi possível confirmar a conta de teste vinculada ao motorista.');
       }
-      split = { calculo, conta, comprador, metodo, meios, tarifaBp };
+      split = { calculo, conta, comprador, metodo, meios, tarifaBp, campoCheckout };
     }
 
     let coletorTeste = null;
@@ -717,6 +724,7 @@ export function criarTratadorPagamentos(deps = {}) {
       checkoutVenceEm: null,
       ...(split ? {
         split: true,
+        splitCheckoutUrl: split.campoCheckout,
         mpCollectorId: split.conta.collectorId,
         mpPayerId: split.comprador,
         splitPreferenciaConfirmada: false,
@@ -777,7 +785,7 @@ export function criarTratadorPagamentos(deps = {}) {
       console.warn('Criação de checkout de teste não confirmada.', { http: criada?.status ?? null, modo: modoCheckout(reserva), rejeitada: Boolean(rejeitada) });
       falhar(502, rejeitada ? 'Não foi possível criar o checkout de teste. Tente novamente.' : 'O checkout anterior precisa de conferência antes de uma nova tentativa.');
     }
-    const campoCheckout = split ? 'sandbox_init_point' : config.urlCheckout;
+    const campoCheckout = split ? split.campoCheckout : config.urlCheckout;
     const urlCheckout = urlCheckoutMp(criada.dados?.[campoCheckout], prefId, campoCheckout);
     const splitConfirmado = split && Boolean(urlCheckout) && vigenciaConfirmada
       && idMp(criada.dados.collector_id) === split.conta.collectorId
@@ -799,7 +807,7 @@ export function criarTratadorPagamentos(deps = {}) {
     if (split && !splitConfirmado) {
       console.warn('Preferência de teste com split não confirmada.', { http: criada.status, vigenciaConfirmada, urlConfirmada: Boolean(urlCheckout) });
       void programarCheckout({ id: pagamentoId, ambiente: 'TESTE' }, d.agora().getTime(), db).catch(() => {});
-      falhar(502, 'O Mercado Pago não confirmou a preferência sandbox com split. Consulte a cobrança existente.');
+      falhar(502, 'O Mercado Pago não confirmou a preferência de teste com split. Consulte a cobrança existente.');
     }
     if (!vigenciaConfirmada || typeof urlCheckout !== 'string' || !demonstracaoConfirmada) {
       if (demonstracao && !demonstracaoConfirmada) {

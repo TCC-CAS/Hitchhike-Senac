@@ -1,6 +1,6 @@
 # Pagamentos de teste (Mercado Pago Checkout Pro)
 
-Infraestrutura backend para a banca do TCC abrir o Checkout Pro **de teste**. Nenhum dinheiro real é movimentado e não há repasse ao motorista: a taxa e o valor do motorista são apenas informativos. Código em `pagamentos.js`; testes em `tests/pagamentos.test.js`.
+Infraestrutura backend para o Checkout Pro de teste. Na demonstração sem split, o vendedor original recebe o pagamento. O fluxo com split usa o OAuth do motorista e exige homologação dos repasses no provedor. Código em `pagamentos.js` e testes em `tests/pagamentos.test.js` e `tests/split.test.js`.
 
 ## Regras
 
@@ -99,6 +99,17 @@ Não há validação de data (`ts`) no webhook, para não rejeitar reenvios leg�
 
 O split fica desligado até a habilitação explícita no servidor. Os testes usam respostas simuladas.
 
+Configuração proposta para a preparação, sem ativação:
+
+```dotenv
+MERCADOPAGO_SPLIT_ENABLED=false
+MERCADOPAGO_SPLIT_TEST_METHOD=SALDO
+MERCADOPAGO_TARIFA_SALDO_PERCENT=
+MERCADOPAGO_SPLIT_CHECKOUT_URL=sandbox_init_point
+```
+
+Preencha o percentual somente após confirmar a tarifa da conta do motorista. A escolha de `init_point` é explícita para a homologação posterior e mantém todas as verificações de ambiente e contas. As credenciais, os IDs autorizados e o mapeamento Firebase existentes são reutilizados. Nenhuma operação exige uma configuração por pagamento.
+
 ### Retomada do checkout
 
 O status `PREFERENCIA_CRIADA` indica que existe um checkout sem cobrança confirmada. `PENDENTE` e `EM_PROCESSAMENTO` indicam uma cobrança registrada pelo provedor que ainda aguarda conclusão. `APROVADO` indica captura confirmada. A API também reconhece preferências de versões anteriores que foram gravadas como `PENDENTE` sem ID de pagamento.
@@ -117,17 +128,18 @@ O botão **Retomar checkout** chama a mesma rota de preferência. Se o Mercado P
 - `GET /api/mercadopago/oauth/callback` troca o código com `test_token=true`. Aceita `live_mode: false` ou a ausência do campo com token `TEST-`. Em ambos os casos, o `user_id` precisa estar em `MERCADOPAGO_OAUTH_TEST_DRIVER_IDS` e coincidir com o titular de `GET /users/me`. A renovação aplica as mesmas verificações. O mesmo callback pode consultar o resultado dentro da validade do `state` sem trocar o código novamente.
 - `GET /api/mercadopago/oauth/status` retorna `{ vinculado, autorizacaoEmAndamento, splitAtivo }`. O Android consulta o estado ao retornar do navegador. `POST /api/mercadopago/oauth/desvincular` remove o vínculo e invalida autorizações abertas.
 - Os tokens e o refresh token rotativo ficam cifrados com AES-256-GCM no SQLite. A renovação usa o grant original e revalida o sandbox e o mesmo titular antes de salvar as novas credenciais. As mensagens do callback e os logs usam motivos fixos e omitem códigos OAuth, tokens, segredos e dados de perfil.
+- A recuperação de uma conta exige `sandbox_verificado=1` e titular na lista OAuth autorizada. O objeto interno retornado leva `sandboxVerificado=true`. Criação e consulta do split usam essa comprovação em conjunto com o titular e a credencial não vazia. Um token com `live_mode=false` confirmado na autorização ou renovação continua utilizável independentemente do prefixo. O tratamento existente de ausência de `live_mode` com `TEST-` e identidade confirmada continua aplicável. A validação de `live_mode` do pagamento permanece separada e exige `false` para split.
 - Para habilitar o vínculo de demonstração, configure `MERCADOPAGO_OAUTH_TEST_DRIVER_IDS` no servidor com os User IDs de motoristas de teste, separados por vírgula. O vínculo funciona com `MERCADOPAGO_SPLIT_ENABLED=false`. Registros OAuth anteriores permanecem salvos e exigem nova autorização para que a verificação de sandbox e titular seja registrada.
 
 ### Primeiro teste de split
 
 1. Preserve o SQLite e as variáveis do OAuth já configuradas (`MERCADOPAGO_CLIENT_ID`, `MERCADOPAGO_CLIENT_SECRET`, `MERCADOPAGO_REDIRECT_URI` e `MERCADOPAGO_TOKEN_KEY`). Mantenha `3796774566` em `MERCADOPAGO_OAUTH_TEST_DRIVER_IDS` e confirme o vínculo existente no Android.
 2. Inclua o comprador de teste `3797087942` em `MERCADOPAGO_TEST_BUYER_IDS` e defina `MERCADOPAGO_SPLIT_TEST_BUYERS=<UID Firebase do passageiro>:3797087942`. Para mais compradores, separe os pares por vírgula. O servidor autentica o passageiro e valida esse mapeamento antes de solicitar a preferência. A sessão Mercado Pago escolhida pelo usuário no checkout é identificada depois, no campo `payer.id` da consulta autenticada.
-3. Escolha `MERCADOPAGO_SPLIT_TEST_METHOD=CARTAO` para o próximo teste. Confirme na conta vendedora a tarifa aplicável ao crédito à vista em **Seu negócio → Custos → Checkouts** e informe-a em `MERCADOPAGO_TARIFA_CARTAO_PERCENT`. O checkout testa cartão de crédito em uma parcela. Para saldo fictício, use `SALDO` e `MERCADOPAGO_TARIFA_SALDO_PERCENT`. Para Pix, use `PIX`, `MERCADOPAGO_TARIFA_PIX_PERCENT` e `MERCADOPAGO_SPLIT_SOMENTE_PIX=true`. Informe zero apenas se a conta confirmar tarifa zero para o meio escolhido. [Taxas e prazos do Checkout Mercado Pago](https://www.mercadopago.com.br/ferramentas-para-vender/check-out)
+3. Prepare `MERCADOPAGO_SPLIT_TEST_METHOD=SALDO` e confirme a tarifa aplicável à conta do motorista em **Seu negócio → Custos → Checkouts** antes de preencher `MERCADOPAGO_TARIFA_SALDO_PERCENT`. A ausência do percentual bloqueia a criação. Informe zero somente com tarifa zero confirmada. Os 5% observados no pagamento sem split pertencem à conta vendedora original e exigem confirmação específica para o motorista. Para cartão de teste, configure `CARTAO` e a tarifa própria em `MERCADOPAGO_TARIFA_CARTAO_PERCENT`. [Taxas e prazos do Checkout Mercado Pago](https://www.mercadopago.com.br/ferramentas-para-vender/check-out)
 4. Para notificações automáticas, configure `PUBLIC_BASE_URL` com a URL pública HTTPS e `MERCADOPAGO_WEBHOOK_SECRET` com o segredo já usado pelo backend. O webhook exige assinatura e referência da preferência em `?pid=`. Se o provedor omitir esse parâmetro, o passageiro pode conciliar por **Atualizar status do pagamento**, usando a consulta autenticada com o token do motorista.
-5. Mantenha `MERCADOPAGO_SPLIT_ENABLED=true` apenas durante o teste autorizado. Use uma nova carona com solicitação aceita e antes da partida para trocar de meio imediatamente. Uma preferência retomada conserva o meio com que foi emitida. O servidor exige o token OAuth sandbox `TEST-`, confere o titular e só entrega `sandbox_init_point` quando a API confirma referência, recebedor, comissão e vigência. `MERCADOPAGO_CHECKOUT_URL` continua aplicável ao fluxo sem split.
-6. Abra o sandbox com a conta compradora de teste. Escolha cartão de crédito e use um cartão de teste oficial na modalidade à vista. No modo `SALDO`, escolha o saldo fictício da conta de teste. O Checkout Pro pode mostrar saldo em conta mesmo quando outro modo foi selecionado. A conciliação exige o meio configurado naquela preferência, `live_mode: false` e os dois IDs esperados. [Meios de pagamento](https://www.mercadopago.com.br/developers/pt/docs/checkout-pro-preferences/additional-settings/payment-methods) · [Cartões e compras de teste](https://www.mercadopago.com.br/developers/pt/docs/checkout-pro-preferences/integration-test/test-purchases) · [Saldo no split 1:1](https://www.mercadopago.com.br/developers/pt/docs/split-payments/split-1-1/integration-configuration/integrate-marketplace)
-7. Confira no painel a tarifa, a comissão e o valor líquido do motorista. Desative o split depois do teste. Os registros de split já emitidos continuam usando a credencial do motorista para conciliação.
+5. Nesta etapa de preparação, mantenha `MERCADOPAGO_SPLIT_ENABLED=false`. A habilitação pertence ao teste externo autorizado posterior. A preferência exige conta OAuth verificada e confirmação de referência, recebedor, comissão e vigência. `MERCADOPAGO_SPLIT_CHECKOUT_URL` aceita `sandbox_init_point` (padrão preservado) ou `init_point`. A URL deve usar HTTPS, domínio oficial, porta padrão, nenhuma credencial embutida e o ID correto da preferência. Cada preferência nova persiste a escolha em `splitCheckoutUrl`, utilizada também na retomada. Registros anteriores sem esse campo usam a configuração atual ou o padrão. `MERCADOPAGO_CHECKOUT_URL` continua aplicável ao fluxo sem split.
+6. Na próxima etapa autorizada, abra o checkout com a conta compradora de teste e escolha o saldo fictício. A conciliação exige o meio configurado naquela preferência, `live_mode: false` e os dois IDs esperados. Um resultado `live_mode=true` continuará divergente nesta etapa. A abertura por `init_point` não muda essa validação. [Meios de pagamento](https://www.mercadopago.com.br/developers/pt/docs/checkout-pro-preferences/additional-settings/payment-methods) · [Compras de teste](https://www.mercadopago.com.br/developers/pt/docs/checkout-pro-preferences/integration-test/test-purchases)
+7. Confira no painel a titularidade da aplicação OAuth que receberá a comissão, a disponibilidade de saldo fictício e a tarifa do motorista. No teste posterior, confira a comissão e o valor líquido recebido. O cálculo protege a base na estimativa, e a consulta autenticada verifica o repasse efetivo. Uma tarifa efetiva diferente da estimativa pode gerar divergência. Os registros de split já emitidos continuam usando a credencial do motorista para conciliação.
 
 ### Painel administrativo
 Página **Pagamentos (teste)** (`GET /api/pagamentos-admin`, só com sessão administrativa): mostra valores cobrados, estimativa (tarifa e comissão enviada) e valores conferidos na API em colunas separadas. Não expõe UIDs nem tokens.

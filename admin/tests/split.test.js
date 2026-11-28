@@ -15,7 +15,7 @@ process.env.DB_PATH = join(tempSplit, 'test.sqlite');
 delete process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 
 const { calcularSplit, conferirRepasse, lerTarifaEstimadaBp } = await import('../split.js');
-const { cifrar, decifrar, lerChaveCifra, criarOauthMercadoPago } = await import('../mercadopagoOauth.js');
+const { cifrar, decifrar, lerChaveCifra, criarOauthMercadoPago, contaOAuthTesteVerificada } = await import('../mercadopagoOauth.js');
 const { criarTratadorPagamentos } = await import('../pagamentos.js');
 const { agendarReembolso } = await import('../reembolsos.js');
 const { montarPagamento, definirProvedorParaTeste } = await import('../firebaseMotoristas.js');
@@ -480,6 +480,104 @@ test('preferência com split: token do motorista, marketplace_fee e Pix', async 
   } finally { await encerrar(ctx.servidor); }
 });
 
+test('OAuth verificado autoriza preferência e consulta após emissão e renovação sem depender do prefixo', async () => {
+  for (const renovar of [false, true]) {
+    const ctx = montar();
+    await vincular(ctx.oauth, ctx.fila, respostaToken({
+      access_token: 'APP_USR-ficticio-verificado', expires_in: renovar ? 60 : 3600
+    }));
+    const token = renovar ? 'APP_USR-ficticio-renovado' : 'APP_USR-ficticio-verificado';
+    if (renovar) ctx.fila.push(respostaToken({ access_token: token }), respostaTitular());
+    ctx.fila.push(respostaTitular(), respostaPreferenciaSplit());
+    const base = await iniciar(ctx.servidor);
+    try {
+      const r = await preferencia(base);
+      assert.equal(r.status, 201);
+      assert.equal(ctx.chamadas.find(c => c.url.endsWith('/checkout/preferences')).headers.Authorization, 'Bearer ' + token);
+      const conta = await ctx.oauth.obterContaMotorista('mot1');
+      assert.equal(contaOAuthTesteVerificada(conta), true);
+      assert.equal(contaOAuthTesteVerificada({ ...conta, sandboxVerificado: false }), false);
+      assert.equal(contaOAuthTesteVerificada({ accessToken: TOKEN_MOTORISTA_MP, collectorId: '555' }), false);
+      ctx.fila.push({ status: 200, dados: { paging: { total: 1 }, results: [pagamentoMp()] } });
+      const consulta = await fetch(base + '/api/pagamentos/auto1/status', {
+        headers: { Authorization: 'Bearer ' + TOKEN_PASSAGEIRO }
+      });
+      assert.equal((await consulta.json()).status, 'APROVADO');
+      assert.equal(ctx.chamadas.find(c => c.url.includes('/v1/payments/search?')).headers.Authorization, 'Bearer ' + token);
+    } finally { await encerrar(ctx.servidor); }
+  }
+});
+
+test('split configura URL explícita na criação e retomada e preserva o valor-base com tarifa SALDO fictícia', async () => {
+  for (const campo of ['init_point', 'sandbox_init_point']) {
+    const configPag = { urlCheckoutSplit: campo, metodoSplit: 'SALDO', tarifaSaldoBp: 237 };
+    const ctx = montar({ configPag });
+    await vincular(ctx.oauth, ctx.fila);
+    const resposta = respostaPreferenciaSplit({ marketplace_fee: 4.40 });
+    ctx.fila.push(respostaTitular(), resposta);
+    const base = await iniciar(ctx.servidor);
+    try {
+      const criada = await preferencia(base);
+      assert.equal(criada.status, 201);
+      const checkout = await criada.json();
+      assert.equal(checkout.checkoutUrl, resposta.dados[campo]);
+      const p = ctx.store.docs.get('pagamentos/auto1');
+      assert.equal(p.splitCheckoutUrl, campo);
+      assert.equal(p.splitMetodo, 'SALDO');
+      assert.equal(p.tarifaEstimadaCentavos, 60);
+      assert.equal(p.marketplaceFeeCentavos, 440);
+      assert.equal(p.motoristaPrevistoCentavos, 2000);
+      configPag.urlCheckoutSplit = campo === 'init_point' ? 'sandbox_init_point' : 'init_point';
+      ctx.fila.push({ status: 200, dados: { ...resposta.dados, expires: true,
+        expiration_date_to: p.checkoutVenceEm.toISOString() } }, pesquisaVazia);
+      const retomada = await preferencia(base);
+      assert.equal(retomada.status, 200);
+      assert.deepEqual(await retomada.json(), checkout);
+      assert.equal(ctx.chamadas.filter(c => c.url.endsWith('/checkout/preferences')).length, 1);
+      const pagamentoSaldo = pagamentoMp({
+        payment_method_id: 'account_money', fee_details: [
+          { type: 'mercadopago_fee', amount: 0.60 }, { type: 'application_fee', amount: 4.40 }
+        ]
+      });
+      ctx.fila.push({ status: 200, dados: { ...pagamentoSaldo, live_mode: true } });
+      await webhook(base, '987654321');
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'DIVERGENTE');
+      ctx.fila.push({ status: 200, dados: pagamentoSaldo });
+      await webhook(base, '987654321');
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').reconciliacao, 'CONFERIDA');
+    } finally { await encerrar(ctx.servidor); }
+  }
+});
+
+test('split rejeita configuração e URL inseguras inclusive quando init_point está selecionado', async () => {
+  for (const campo of ['outro', 'https://checkout.example.test']) {
+    const ctx = montar({ configPag: { urlCheckoutSplit: campo } });
+    const base = await iniciar(ctx.servidor);
+    try {
+      assert.equal((await preferencia(base)).status, 503);
+      assert.equal(ctx.chamadas.length, 0);
+    } finally { await encerrar(ctx.servidor); }
+  }
+  for (const url of [
+    'https://checkout.example.test/?pref_id=pref-split-1',
+    'http://www.mercadopago.com.br/?pref_id=pref-split-1',
+    'https://credencial@www.mercadopago.com.br/?pref_id=pref-split-1',
+    'https://www.mercadopago.com.br:444/?pref_id=pref-split-1',
+    'https://www.mercadopago.com.br/?pref_id=outro'
+  ]) {
+    const ctx = montar({ configPag: { urlCheckoutSplit: 'init_point' } });
+    await vincular(ctx.oauth, ctx.fila);
+    ctx.fila.push(respostaTitular(), respostaPreferenciaSplit({ init_point: url }));
+    const base = await iniciar(ctx.servidor);
+    try {
+      const r = await preferencia(base);
+      assert.equal(r.status, 502);
+      assert.equal((await r.json()).checkoutUrl, undefined);
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').splitPreferenciaConfirmada, false);
+    } finally { await encerrar(ctx.servidor); }
+  }
+});
+
 const pesquisaVazia = { status: 200, dados: { paging: { total: 0 }, results: [] } };
 
 function consultarPreferencia(ctx) {
@@ -649,17 +747,18 @@ test('preferência com split: motorista sem conta vinculada e configuração inc
 });
 
 test('split bloqueia comprador, credencial, identidade e configuração inválidas antes de criar preferência', async () => {
-  for (const [configPag, token, titular, status, consultas] of [
+  for (const [configPag, token, titular, status, consultas, revogarSandbox] of [
     [{ compradoresSplit: new Map() }, {}, 555, 503, 0],
     [{ compradoresSplit: new Map([['outro', '777']]) }, {}, 555, 403, 0],
     [{ compradoresSplit: new Map([['pass1', '999']]) }, {}, 555, 403, 0],
     [{ compradoresSplit: new Map([['pass1', '555']]), testeCompradores: ['555'] }, {}, 555, 403, 0],
     [{ restringirPix: false }, {}, 555, 503, 0],
-    [{}, { access_token: 'APP_USR-ficticio' }, 555, 403, 0],
+    [{}, {}, 555, 409, 0, true],
     [{}, {}, 999, 403, 1]
   ]) {
     const ctx = montar({ configPag });
     await vincular(ctx.oauth, ctx.fila, respostaToken(token));
+    if (revogarSandbox) ctx.bancoOauth.prepare('UPDATE mp_contas SET sandbox_verificado=0').run();
     ctx.chamadas.length = 0;
     ctx.fila.push(respostaTitular(titular));
     const base = await iniciar(ctx.servidor);
