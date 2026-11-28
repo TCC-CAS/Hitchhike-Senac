@@ -54,6 +54,9 @@ object ParticipantesDialog {
                             participantes = lista,
                             caronaId = caronaId,
                             avaliacaoRepository = avaliacaoRepository,
+                            aoConsultarAvaliacoes = { uid ->
+                                CaronaComunitariaDialog.avaliacoes(context, scope, backend, uid)
+                            },
                             aoAvaliar = {
                                 carregarLista()
                                 aoAtualizar()
@@ -83,6 +86,7 @@ object ParticipantesDialog {
         participantes: List<Participante>,
         caronaId: String,
         avaliacaoRepository: AvaliacaoFirestoreRepository,
+        aoConsultarAvaliacoes: (String) -> Unit,
         aoAvaliar: () -> Unit
     ) {
         container.removeAllViews()
@@ -114,6 +118,8 @@ object ParticipantesDialog {
             val repStr = ReputacaoTexto.formatar(p.reputacao.media, p.reputacao.quantidade, modelosRep)
             val viagensStr = ResumoViagens.viagens(p.reputacao.viagens, modelosViagens)
             tvReputacao.text = context.getString(R.string.participantes_viagens, repStr, viagensStr)
+            tvReputacao.append("\n" + context.getString(R.string.avaliacoes_publicadas))
+            tvReputacao.setOnClickListener { aoConsultarAvaliacoes(p.uid) }
 
             when {
                 p.jaAvaliou -> {

@@ -171,6 +171,10 @@ class PerfilActivity : AppCompatActivity() {
                     }
                     binding.tvViagensRealizadas.text = "$resumoViagens$detalhePapeis"
                     binding.tvViagensRealizadas.visibility = View.VISIBLE
+                    binding.tvReputacao.append(" · " + getString(R.string.avaliacoes_publicadas))
+                    binding.tvReputacao.setOnClickListener {
+                        CaronaComunitariaDialog.avaliacoes(this@PerfilActivity, lifecycleScope, caronasBackendRepository)
+                    }
                 },
                 onFailure = {
                     // Mantém exibição padrão sem nota fictícia quando offline
@@ -237,8 +241,7 @@ class PerfilActivity : AppCompatActivity() {
                 user.veiculoPlaca?.takeIf { it.isNotBlank() }
             ).joinToString(" · ").ifBlank { "Veículo cadastrado na solicitação" }
             binding.tvDadosVeiculo.text = dadosVeiculo
-            binding.tvEstatisticasMotorista.text =
-                "Taxa de aceite: ${"%.0f".format(user.taxaAceite)}%"
+            binding.tvEstatisticasMotorista.visibility = View.GONE
         } else {
             binding.cardMotorista.visibility = View.GONE
             binding.bannerMotorista.visibility = View.VISIBLE

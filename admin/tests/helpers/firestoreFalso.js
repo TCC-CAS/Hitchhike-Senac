@@ -13,6 +13,7 @@ export function criarFirestoreFalso(inicial = []) {
     falhaTransacao: 0, // número de próximas transações que falham antes de gravar
     commitDepoisErro: false, // grava e depois devolve erro (falha ambígua)
     falhaLeitura: false,
+    getAll(...refs) { return Promise.all(refs.map(ref => ref.get())); },
     collection(nome) {
       const filtros = [];
       const consulta = {
@@ -44,20 +45,23 @@ export function criarFirestoreFalso(inicial = []) {
         where(campo, op, valor) { filtros.push([campo, op, valor]); return consulta; },
         orderBy() { return consulta; },
         limit(n) { consulta.limite = n; return consulta; },
-        startAfter(doc) { consulta.cursor = doc.id; return consulta; },
+        startAfter(doc) { consulta.cursor = typeof doc === 'string' ? doc : doc.id; return consulta; },
         async get() {
           if (api.falhaLeitura) throw new Error('falha de leitura simulada');
           const atende = v => filtros.every(([campo, op, valor]) => {
             if (op === '==') return v?.[campo] === valor;
             if (op === 'in' && Array.isArray(valor)) return valor.includes(v?.[campo]);
+            if (op === '<=') return v?.[campo] != null && v[campo] <= valor;
+            if (op === '>') return v?.[campo] != null && v[campo] > valor;
             return true;
           });
           const lista = [...docs]
-            .filter(([p, v]) => p.startsWith(`${nome}/`) && p.split('/')[1] > consulta.cursor && atende(v))
-            .sort(([a], [b]) => a.localeCompare(b))
+            .filter(([p, v]) => p.startsWith(`${nome}/`) && !p.slice(nome.length + 1).includes('/')
+              && p.slice(nome.length + 1) > consulta.cursor && atende(v))
+            .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
             .slice(0, consulta.limite)
             .map(([p, v]) => {
-              const id = p.split('/')[1];
+              const id = p.slice(nome.length + 1);
               return { id, ref: { path: p, id }, exists: true, data: () => structuredClone(v) };
             });
           return { docs: lista };

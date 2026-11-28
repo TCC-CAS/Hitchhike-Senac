@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scryptSync } from 'node:crypto';
+import { criarFirestoreFalso } from './helpers/firestoreFalso.js';
 const temp=mkdtempSync(join(tmpdir(),'hitchhike-test-'));process.env.DB_PATH=join(temp,'test.sqlite');delete process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 const {db}=await import('../db.js');const {server,csvCell}=await import('../server.js');const {definirProvedorParaTeste,definirAuditoriaParaTeste}=await import('../firebaseMotoristas.js');
 function pedido(uid,status='PENDENTE',extra={}){return {motoristaUid:uid,placa:'ABC1D23',modelo:'Fit',cor:'Prata',status,cnhNumero:'cnh-secreta',criadoEm:{toDate:()=>new Date('2026-03-01T15:04:00.000Z')},...extra};}
@@ -42,6 +43,32 @@ assert.equal((await call('data')).status,401);
 r=await call('login',{email:'test@example.com',password:'NewPassword123456'},false);assert.equal(r.status,200);cookie=r.headers.get('set-cookie').split(';')[0];assert.equal((await call('logout',{})).status,200);assert.equal((await call('data')).status,401);
 });
 test('CSV neutraliza fórmulas e escapa aspas',()=>{assert.equal(csvCell('=2+2'),'"\'=2+2"');assert.equal(csvCell(' +SUM(A1)'),'"\' +SUM(A1)"');assert.equal(csvCell('a"b'),'"a""b"');});
+test('denúncias administrativas exigem sessão e registram parecer com o autor da sessão', async () => {
+ const id = 'a'.repeat(64);
+ const raiz = 'denuncias-admin';
+ const doc = `${raiz}/${id}`;
+ const loja = criarFirestoreFalso([[`denuncias/${id}`, {
+   id, caronaId: 'carona-teste', status: 'PENDENTE', categoria: 'OUTROS',
+   denuncianteUid: 'pass-teste', denunciadoUid: 'mot-teste', descricao: 'Descrição fictícia', criadoEm: new Date()
+ }]]);
+ definirProvedorParaTeste(async () => loja);
+ try {
+   const sessao = (await call('login', { email: 'reader@example.com', password: 'ReaderPassword123' }, false))
+     .headers.get('set-cookie').split(';')[0];
+   const review = { status: 'EM_ANALISE', parecer: 'Conferência fictícia', responsavel: 'cliente-alterado' };
+   for (const [rota, body] of [[raiz, null], [doc, null], [doc, review]]) {
+     assert.equal((await call(rota, body, false)).status, 401);
+   }
+   assert.equal((await call(doc, review, false, { cookie: sessao, Origin: 'https://evil.example' })).status, 403);
+   const lista = await (await call(raiz + '?status=PENDENTE', null, false, { cookie: sessao })).json();
+   assert.deepEqual(lista.denuncias.map(d => d.id), [id]);
+   assert.equal(lista.denuncias[0].descricao, undefined);
+   assert.equal((await call(doc, review, false, { cookie: sessao })).status, 200);
+   const detalhe = await (await call(doc, null, false, { cookie: sessao })).json();
+   assert.equal(detalhe.status, 'EM_ANALISE');
+   assert.equal(detalhe.historico[0].responsavel, 'reader@example.com');
+ } finally { definirProvedorParaTeste(null); }
+});
 test('rotas CNH exigem sessão, origem permitida e campos válidos',async()=>{
  assert.equal((await call('cnh',null,false)).status,401);
  assert.equal((await call('cnh/ocr',{imagem:'invalida'},false)).status,401);
@@ -96,9 +123,11 @@ try{
  assert.equal(Object.hasOwn(corpo.solicitacoes[0],'cnhNumero'),false);
  assert.doesNotMatch(JSON.stringify(corpo),/cnh-12345678900|hash-da-senha-local|BEGIN PRIVATE KEY/);
 }finally{definirProvedorParaTeste(null);}
-const conferencia={nome:'Marina',categoria:'B',validade:'2099-12-31',documentoConferido:true,qrConferidoVio:true};
+const conferencia={nome:'Marina',categoria:'B',validade:'2099-12-31',tipoHabilitacao:'DEFINITIVA',documentoConferido:true,qrConferidoVio:true};
 const loja=criarFirestore([
  ...['uidAprovar','uidParalelo','uidAuditoria'].map(uid=>['cnh_admin/'+uid,conferencia]),
+ ['cnh_admin/uidSemTipo',{nome:'Marina',categoria:'B',validade:'2099-12-31',documentoConferido:true,qrConferidoVio:true}],
+ ['solicitacoes_motoristas/uidSemTipo',pedido('uidSemTipo')],['usuarios/uidSemTipo',perfil()],
  ['solicitacoes_motoristas/uidAprovar',pedido('uidAprovar')],['usuarios/uidAprovar',perfil()],
  ['solicitacoes_motoristas/uidRecusar',pedido('uidRecusar')],['usuarios/uidRecusar',perfil()],
  ['solicitacoes_motoristas/uidAntigo',pedido('uidAntigo','aprovado')],['usuarios/uidAntigo',perfil()],
@@ -120,6 +149,9 @@ try{
  const divergente=await postar(sessao,'uidDivergente','aprovar');
  assert.equal(divergente.status,409);
  assert.equal(loja.docs.get('solicitacoes_motoristas/uidDivergente').status,'PENDENTE');
+ const semTipo=await postar(sessao,'uidSemTipo','aprovar');
+ assert.equal(semTipo.status,409);
+ assert.equal(loja.docs.get('usuarios/uidSemTipo').condutorValidado,false);
  const antigo=await postar(sessao,'uidAntigo','aprovar');
  assert.equal(antigo.status,409);
  assert.equal(loja.docs.get('solicitacoes_motoristas/uidAntigo').status,'aprovado');

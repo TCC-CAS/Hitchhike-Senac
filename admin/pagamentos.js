@@ -4,10 +4,13 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import { FieldPath } from 'firebase-admin/firestore';
 import { obterFirestore } from './firebaseMotoristas.js';
-import { calcularSplit, conferirRepasse, lerTarifaEstimadaBp } from './split.js';
+import { calcularSplit, conferirRepasse, lerTarifaEstimadaBp, meiosDoSplit, meioSplitConfere } from './split.js';
 import { criarOauthMercadoPago } from './mercadopagoOauth.js';
-import { caronaAceitaPagamento } from './caronasCiclo.js';
+import { caronaAceitaPagamento, caronaPrazoDeInicioEncerrado, millis, pagamentoQueBloqueiaCheckout,
+  preferenciaSemCobranca, statusPagamentoExibicao } from './caronasCiclo.js';
+import { agendarReembolso, criarProcessadorReembolsos, reembolsoPublico, reservaRemovida } from './reembolsos.js';
 
 const MP_API = 'https://api.mercadopago.com';
 const TAXA_PERCENTUAL = 25;
@@ -15,6 +18,41 @@ const MINIMO_CENTAVOS = 250; // R$ 2,50
 const MAXIMO_CENTAVOS = 100000; // R$ 1.000,00 (limite de segurança para o valor-base)
 const ID_SEGURO = /^[A-Za-z0-9_-]{1,128}$/;
 const ID_MP = /^\d{1,20}$/;
+const VIGENCIA_CHECKOUT_MS = 15 * 60_000;
+const ESPERA_CONCILIACAO_MS = 60_000;
+
+function idMp(valor) {
+  const id = typeof valor === 'string' || Number.isSafeInteger(valor) ? String(valor) : '';
+  return ID_MP.test(id) ? id : '';
+}
+
+function idsTeste(valor = '') {
+  const ids = valor.split(',').map(id => id.trim()).filter(Boolean);
+  return ids.every(id => ID_MP.test(id)) ? ids : [];
+}
+
+function compradoresSplit(valor = '') {
+  const pares = new Map();
+  for (const item of valor.split(',').map(item => item.trim()).filter(Boolean)) {
+    const [uid, mpId, ...extras] = item.split(':').map(campo => campo.trim());
+    if (!ID_SEGURO.test(uid) || !idMp(mpId) || extras.length || pares.has(uid)) return new Map();
+    pares.set(uid, mpId);
+  }
+  return pares;
+}
+
+function urlCheckoutMp(valor, prefId, campo) {
+  try {
+    const url = new URL(valor);
+    const origens = campo === 'sandbox_init_point'
+      ? ['https://sandbox.mercadopago.com.br', 'https://sandbox.mercadopago.com']
+      : ['https://www.mercadopago.com.br', 'https://www.mercadopago.com'];
+    return origens.includes(url.origin)
+      && !url.username && !url.password && url.searchParams.get('pref_id') === prefId ? url.href : null;
+  } catch { return null; }
+}
+
+const modoCheckout = p => p.split === true ? 'TESTE_COM_SPLIT' : 'TESTE_SEM_SPLIT';
 
 function falhar(status, mensagem) {
   throw Object.assign(new Error(mensagem), { status });
@@ -85,10 +123,20 @@ export function criarTratadorPagamentos(deps = {}) {
       webhookSecret: process.env.MERCADOPAGO_WEBHOOK_SECRET || '',
       baseUrl: (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, ''),
       urlCheckout: process.env.MERCADOPAGO_CHECKOUT_URL === 'sandbox_init_point' ? 'sandbox_init_point' : 'init_point',
+      meioDemonstracao: process.env.MERCADOPAGO_DEMO_PAYMENT_METHOD || '',
+      testeCompradores: idsTeste(process.env.MERCADOPAGO_TEST_BUYER_IDS),
+      compradoresSplit: compradoresSplit(process.env.MERCADOPAGO_SPLIT_TEST_BUYERS),
+      testeVendedores: idsTeste(process.env.MERCADOPAGO_TEST_SELLER_IDS),
+      reembolsosAtivos: process.env.MERCADOPAGO_REFUNDS_ENABLED === 'true'
+        && (!process.env.MERCADOPAGO_REFUND_PAYMENT_IDS || idsTeste(process.env.MERCADOPAGO_REFUND_PAYMENT_IDS).length > 0),
+      reembolsoPagamentoIds: idsTeste(process.env.MERCADOPAGO_REFUND_PAYMENT_IDS),
       // Split 1:1: DESLIGADO por padrão. Só ativa com MERCADOPAGO_SPLIT_ENABLED=true.
       splitAtivo: process.env.MERCADOPAGO_SPLIT_ENABLED === 'true',
       // Tarifa Mercado Pago ESTIMADA (%). Sem valor configurado o split não é habilitado.
       tarifaBp: lerTarifaEstimadaBp(process.env.MERCADOPAGO_TARIFA_PIX_PERCENT || ''),
+      tarifaCartaoBp: lerTarifaEstimadaBp(process.env.MERCADOPAGO_TARIFA_CARTAO_PERCENT || ''),
+      tarifaSaldoBp: lerTarifaEstimadaBp(process.env.MERCADOPAGO_TARIFA_SALDO_PERCENT || ''),
+      metodoSplit: process.env.MERCADOPAGO_SPLIT_TEST_METHOD || 'PIX',
       // Restringe o checkout a Pix (bank_transfer) para a estimativa de tarifa fazer sentido.
       restringirPix: process.env.MERCADOPAGO_SPLIT_SOMENTE_PIX !== 'false'
     }),
@@ -113,6 +161,11 @@ export function criarTratadorPagamentos(deps = {}) {
   }
 
   const oauth = d.oauth || criarOauthMercadoPago({ fetch: d.fetch, agora: d.agora });
+
+  async function tokenDoSplit(p) {
+    const conta = await oauth.obterContaMotorista(p.motoristaUid);
+    return conta?.collectorId === p.mpCollectorId && conta?.accessToken?.startsWith('TEST-') ? conta.accessToken : '';
+  }
 
   async function mercadoPago(caminho, { method = 'GET', body, chaveIdempotencia, token } = {}) {
     const accessToken = token || d.config().accessToken;
@@ -143,20 +196,50 @@ export function criarTratadorPagamentos(deps = {}) {
     return token.uid;
   }
 
+  function validarPagamento(atual, mp, referencia, config, paraReembolso = false) {
+    if (!mp || mp.external_reference !== referencia) return false;
+    const coletor = idMp(mp.collector_id);
+    const comprador = idMp(mp.payer?.id);
+    const valorConfere = typeof mp.transaction_amount === 'number'
+      && Math.round(Number((mp.transaction_amount * 100).toFixed(4))) === atual.totalCentavos;
+    if (mp.currency_id !== 'BRL' || !valorConfere) return false;
+    if (atual.split === true) {
+      return atual.ambiente === 'TESTE' && atual.splitPreferenciaConfirmada === true
+        && mp.live_mode === false && coletor && coletor === atual.mpCollectorId && comprador && comprador !== coletor
+        && comprador === atual.mpPayerId && meioSplitConfere(atual.splitMetodo || 'PIX', mp)
+        && (!paraReembolso || config.testeCompradores?.includes(comprador));
+    }
+    const vendedores = config.testeVendedores || [];
+    const coletorConfere = atual.mpCollectorId ? coletor === atual.mpCollectorId
+      : atual.split !== true && (!vendedores.length || vendedores.includes(coletor));
+    const parTeste = atual.ambiente === 'TESTE' && atual.split !== true
+      && coletor !== comprador && vendedores.includes(coletor) && (config.testeCompradores || []).includes(comprador);
+    if (atual.demonstracaoMetodo) {
+      return parTeste && coletorConfere && comprador === atual.mpPayerId
+        && typeof mp.live_mode === 'boolean' && meioSplitConfere(atual.demonstracaoMetodo, mp);
+    }
+    const sandbox = mp.live_mode === false && (atual.ambiente == null || atual.ambiente === 'TESTE');
+    return paraReembolso ? parTeste && coletorConfere && typeof mp.live_mode === 'boolean'
+      : coletorConfere && (sandbox || (mp.live_mode === true && parTeste));
+  }
+
   /** Aplica um pagamento já confirmado na API do Mercado Pago. Idempotente. */
   async function aplicarPagamentoMp(db, mp) {
     const pagamentoId = typeof mp?.external_reference === 'string' ? mp.external_reference : '';
     if (!ID_SEGURO.test(pagamentoId)) return { ignorado: 'sem_referencia' };
     const novoStatus = statusInterno(mp.status);
-    if (!novoStatus) return { ignorado: 'status_desconhecido' };
+    const mpId = idMp(mp.id);
+    if (!novoStatus || !mpId) return { ignorado: 'pagamento_invalido' };
     const ref = db.collection('pagamentos').doc(pagamentoId);
     return db.runTransaction(async tx => {
       const doc = await tx.get(ref);
       if (!doc.exists) return { ignorado: 'nao_encontrado' };
       const atual = doc.data() || {};
+      const consistente = validarPagamento(atual, mp, pagamentoId, d.config());
+      const outroPagamento = atual.mpPaymentId && atual.mpPaymentId !== mpId;
       const financeiro = () => {
         if (atual.split !== true || mp.status !== 'approved') return {};
-        const c = conferirRepasse(mp, atual.valorBaseCentavos);
+        const c = conferirRepasse(mp, atual.valorBaseCentavos, atual.marketplaceFeeCentavos);
         const campos = {
           reconciliacao: c.situacao,
           tarifaRealCentavos: c.tarifaRealCentavos ?? null,
@@ -169,25 +252,30 @@ export function criarTratadorPagamentos(deps = {}) {
       };
       if (atual.status === 'APROVADO') {
         // Aprovação nunca regride; só completa a conferência financeira se ainda estava indisponível.
-        if (atual.split === true && atual.reconciliacao === 'INDISPONIVEL' && mp.status === 'approved'
-          && String(mp.id) === atual.mpPaymentId) {
+        if (outroPagamento && novoStatus === 'APROVADO' && consistente && atual.mpPagamentoDuplicadoId !== mpId) {
+          tx.update(ref, { mpPagamentoDuplicadoId: mpId, divergenciaFinanceira: true, atualizadoEm: d.agora() });
+        }
+        if (consistente && atual.split === true && atual.reconciliacao === 'INDISPONIVEL' && novoStatus === 'APROVADO'
+          && !outroPagamento) {
           const extra = financeiro();
           if (extra.reconciliacao && extra.reconciliacao !== 'INDISPONIVEL') tx.update(ref, { ...extra, atualizadoEm: d.agora() });
         }
         return { ignorado: 'ja_aprovado', status: 'APROVADO' };
+      }
+      if (outroPagamento && ['DIVERGENTE', 'EM_PROCESSAMENTO'].includes(atual.status)) {
+        if (novoStatus === 'APROVADO' && consistente && atual.mpPagamentoDuplicadoId !== mpId) {
+          tx.update(ref, { status: 'DIVERGENTE', mpPagamentoDuplicadoId: mpId, divergenciaFinanceira: true, atualizadoEm: d.agora() });
+        }
+        return { ignorado: 'outra_tentativa', status: atual.status };
       }
       const ultimaMp = mp.date_last_updated ? Date.parse(mp.date_last_updated) : NaN;
       const ultimaGravada = atual.mpUltimaAtualizacao ? Date.parse(atual.mpUltimaAtualizacao) : NaN;
       if (novoStatus !== 'APROVADO' && Number.isFinite(ultimaMp) && Number.isFinite(ultimaGravada) && ultimaMp < ultimaGravada) {
         return { ignorado: 'tentativa_antiga', status: atual.status };
       }
-      const valorConfere = typeof mp.transaction_amount === 'number'
-        && Math.round(Number((mp.transaction_amount * 100).toFixed(4))) === atual.totalCentavos;
-      const coletorConfere = atual.split !== true || String(mp.collector_id ?? '') === atual.mpCollectorId;
-      const consistente = mp.currency_id === 'BRL' && valorConfere && coletorConfere && mp.live_mode !== true;
       const agora = d.agora();
       const campos = {
-        mpPaymentId: String(mp.id),
+        mpPaymentId: mpId,
         mpStatus: String(mp.status),
         mpStatusDetail: typeof mp.status_detail === 'string' ? mp.status_detail.slice(0, 100) : null,
         mpUltimaAtualizacao: typeof mp.date_last_updated === 'string' ? mp.date_last_updated : null,
@@ -197,20 +285,267 @@ export function criarTratadorPagamentos(deps = {}) {
         tx.update(ref, { ...campos, status: 'DIVERGENTE' });
         return { status: 'DIVERGENTE' };
       }
-      if (novoStatus === 'APROVADO') Object.assign(campos, { aprovadoEm: agora }, financeiro());
+      if (atual.mpPagamentoDuplicadoId) return { status: 'DIVERGENTE' };
+      if (novoStatus === 'APROVADO' && ID_SEGURO.test(atual.solicitacaoId || '')) {
+        const anteriores = await tx.get(db.collection('pagamentos').where('solicitacaoId', '==', atual.solicitacaoId));
+        if (anteriores.docs.some(p => p.id !== pagamentoId && p.data().status === 'APROVADO')) {
+          tx.update(ref, { ...campos, status: 'DIVERGENTE', divergenciaFinanceira: true });
+          return { status: 'DIVERGENTE' };
+        }
+      }
+      if (novoStatus === 'APROVADO') {
+        Object.assign(campos, { aprovadoEm: agora }, financeiro());
+        if (ID_SEGURO.test(atual.caronaId || '')) {
+          const carona = (await tx.get(db.collection('caronas').doc(atual.caronaId))).data();
+          const encerramento = carona?.status === 'CANCELADA'
+            ? (await tx.get(db.collection('caronas_encerramentos').doc(atual.caronaId))).data() : null;
+          const pedido = ID_SEGURO.test(atual.solicitacaoId || '')
+            ? (await tx.get(db.collection('solicitacoes_caronas').doc(atual.solicitacaoId))).data() : null;
+          Object.assign(campos, agendarReembolso({ ...atual, ...campos, status: novoStatus },
+            { ...encerramento, ...carona }, agora, reservaRemovida(atual, carona, pedido)));
+          if (atual.reembolso && !atual.reembolsoProximaEm
+              && ['SEM_PAGAMENTO_APROVADO', 'DIVERGENCIA_FINANCEIRA'].includes(atual.reembolso.ultimoResultado)) {
+            campos.reembolso = { ...atual.reembolso, status: 'REEMBOLSO_PENDENTE', intervencao: false, podeTentar: false };
+            campos.reembolsoProximaEm = agora;
+          }
+        }
+      }
       tx.update(ref, { ...campos, status: novoStatus });
       return { status: novoStatus };
     });
   }
 
-  async function reconciliarPorReferencia(db, pagamentoId, token) {
+  async function pesquisarPagamentos(pagamentoId, token) {
     const r = await mercadoPago(`/v1/payments/search?external_reference=${encodeURIComponent(pagamentoId)}&sort=date_created&criteria=desc&limit=10`, { token });
-    if (!r.ok || !Array.isArray(r.dados?.results)) return false;
-    const ordenados = r.dados.results
+    return r.ok && Array.isArray(r.dados?.results) ? r.dados : null;
+  }
+
+  async function reconciliarPorReferencia(db, pagamentoId, token) {
+    const pesquisa = await pesquisarPagamentos(pagamentoId, token);
+    if (!pesquisa) return false;
+    await aplicarResultados(db, pagamentoId, pesquisa.results);
+    return true;
+  }
+
+  async function aplicarResultados(db, pagamentoId, resultados) {
+    const ordenados = resultados
       .filter(p => p?.external_reference === pagamentoId)
       .sort((a, b) => Date.parse(a.date_last_updated || 0) - Date.parse(b.date_last_updated || 0));
     for (const pagamento of ordenados) await aplicarPagamentoMp(db, pagamento);
+  }
+
+  async function reconciliarExistente(db, id, pagamento, token) {
+    const mpId = idMp(pagamento.mpPaymentId);
+    if (!mpId) return reconciliarPorReferencia(db, id, token);
+    const consulta = await mercadoPago(`/v1/payments/${mpId}`, { token });
+    if (!consulta.ok || idMp(consulta.dados?.id) !== mpId || consulta.dados.external_reference !== id) return false;
+    await aplicarPagamentoMp(db, consulta.dados);
     return true;
+  }
+
+  const reembolsos = criarProcessadorReembolsos({ banco, agora: d.agora, config: d.config,
+    mercadoPago, idMp, validarPagamento, reconciliarExistente, tokenDoSplit });
+
+  function respostaCheckout(res, codigo, p, checkoutUrl) {
+    json(res, codigo, {
+      pagamentoId: p.id, checkoutUrl, valorBase: p.valorBase, taxa: p.taxa, total: p.total,
+      status: 'PREFERENCIA_CRIADA', modoCheckout: modoCheckout(p)
+    });
+  }
+
+  async function conferirPreferenciaAnterior(db, p, config) {
+    if (!preferenciaSemCobranca(p) || p.ambiente !== 'TESTE') return null;
+    try {
+      const token = p.split === true ? await tokenDoSplit(p) : config.accessToken;
+      if (!token) return null;
+      let coletor = p.mpCollectorId;
+      if (!coletor && p.split !== true && token.startsWith('TEST-')) {
+        const titular = await mercadoPago('/users/me', { token });
+        if (titular.ok) coletor = idMp(titular.dados?.id);
+      }
+      const prefId = encodeURIComponent(p.mpPreferenceId);
+      const consulta = await mercadoPago(`/checkout/preferences/${prefId}`, { token });
+      const pref = consulta.dados;
+      if (!coletor || !consulta.ok || pref?.id !== p.mpPreferenceId || pref.external_reference !== p.id
+          || idMp(pref.collector_id) !== coletor) return null;
+
+      const fim = Date.parse(pref.expiration_date_to);
+      const agora = d.agora().getTime();
+      const expirada = pref.preference_expired === true || (pref.expires === true && fim <= agora);
+      const pesquisa = await pesquisarPagamentos(p.id, token);
+      if (!pesquisa) return null;
+      await aplicarResultados(db, p.id, pesquisa.results);
+      if (pesquisa.paging?.total !== 0 || pesquisa.results.length !== 0) return null;
+
+      if (!expirada) {
+        if (p.checkoutEncerradoEm || pref.expires !== true || !Number.isFinite(fim) || fim <= agora
+          || (p.split === true) !== (config.splitAtivo === true)) return null;
+        if (p.split === true && (config.compradoresSplit?.get(p.passageiroUid) !== p.mpPayerId
+          || !config.testeCompradores?.includes(p.mpPayerId))) return null;
+        if (p.demonstracaoMetodo && (config.meioDemonstracao !== p.demonstracaoMetodo
+          || config.compradoresSplit?.get(p.passageiroUid) !== p.mpPayerId
+          || !config.testeCompradores?.includes(p.mpPayerId) || !config.testeVendedores?.includes(coletor))) return null;
+        const url = p.split === true
+          ? p.splitPreferenciaConfirmada === true && pref.marketplace_fee === reais(p.marketplaceFeeCentavos)
+            && urlCheckoutMp(pref.sandbox_init_point, p.mpPreferenceId, 'sandbox_init_point')
+          : urlCheckoutMp(pref[config.urlCheckout], p.mpPreferenceId, config.urlCheckout);
+        return url ? { url, fim } : null;
+      }
+
+      // Só reemite depois da expiração remota, de uma janela de propagação e de duas fontes sem cobrança.
+      const encerradaEm = Number.isFinite(fim) && fim <= agora ? fim : millis(p.checkoutEncerradoEm);
+      const ref = db.collection('pagamentos').doc(p.id);
+      if (encerradaEm === null || agora - encerradaEm < ESPERA_CONCILIACAO_MS) {
+        if (!p.checkoutEncerradoEm) await ref.update({ checkoutEncerradoEm: new Date(encerradaEm ?? agora) });
+        return null;
+      }
+      const pedidos = await mercadoPago(`/merchant_orders/search?preference_id=${prefId}&limit=10`, { token });
+      const ordens = pedidos.dados?.elements;
+      if (!pedidos.ok || !Array.isArray(ordens) || pedidos.dados.total !== ordens.length
+          || !ordens.every(o => o.preference_id === p.mpPreferenceId && o.external_reference === p.id
+            && Array.isArray(o.payments))) return null;
+      const pagamentos = ordens.flatMap(o => o.payments);
+      if (pagamentos.length) {
+        for (const item of pagamentos.slice(0, 10)) {
+          if (idMp(item?.id)) await reconciliarExistente(db, p.id, { mpPaymentId: item.id }, token);
+        }
+        return null;
+      }
+      const liberada = await db.runTransaction(async tx => {
+        const atual = (await tx.get(ref)).data();
+        if (!preferenciaSemCobranca(atual) || atual.mpPreferenceId !== p.mpPreferenceId) return false;
+        tx.update(ref, {
+          status: 'PREFERENCIA_EXPIRADA', checkoutEncerradoEm: new Date(encerradaEm),
+          checkoutSemPagamentoEm: d.agora(), checkoutReemissaoConfirmadaEm: d.agora(), atualizadoEm: d.agora()
+        });
+        return true;
+      });
+      return liberada ? { expirada: true } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function encerrarCheckoutComPagamentoRegistrado(db, id) {
+    const p = (await db.collection('pagamentos').doc(id).get()).data();
+    if (!p?.mpPaymentId || (!p.mpCollectorId && !d.config().testeVendedores?.length)) return;
+    let checkouts = [{ ...p, id }];
+    if (['APROVADO', 'DIVERGENTE', 'EM_PROCESSAMENTO'].includes(p.status) && ID_SEGURO.test(p.solicitacaoId || '')) {
+      const { docs } = await db.collection('pagamentos').where('solicitacaoId', '==', p.solicitacaoId).get();
+      checkouts = docs.map(doc => ({ ...doc.data(), id: doc.id }));
+    }
+    const agora = d.agora().getTime();
+    await Promise.allSettled(checkouts.filter(x => x.mpPreferenceId && (x.split !== true || x.id !== id))
+      .map(x => programarCheckout(x, agora, db)));
+  }
+
+  /** Encerra ou programa apenas a preferência. Pagamentos já iniciados continuam conciliáveis. */
+  async function programarCheckout(p, fimMs, db = banco()) {
+    if (p.ambiente !== 'TESTE' || !ID_SEGURO.test(p.id)) return false;
+    const ref = db.collection('pagamentos').doc(p.id);
+    const reserva = await db.runTransaction(async tx => {
+      const atual = (await tx.get(ref)).data();
+      if (!atual || atual.ambiente !== 'TESTE') return null;
+      const vence = millis(atual.checkoutVenceEm);
+      if (atual.checkoutEncerradoEm || (vence !== null && vence <= fimMs)) return { concluida: true };
+      if (atual.checkoutEmCriacao || atual.checkoutIncerto || !atual.mpPreferenceId) return null;
+      const agora = d.agora().getTime();
+      if (atual.checkoutSincronizandoAte > agora) return null;
+      tx.update(ref, { checkoutSincronizandoAte: agora + 120000 });
+      return { atual: { ...atual, id: p.id } };
+    });
+    if (!reserva || reserva.concluida) return reserva?.concluida === true;
+    try {
+      return await atualizarVigencia(reserva.atual, fimMs, ref);
+    } finally {
+      await ref.update({ checkoutSincronizandoAte: null });
+    }
+  }
+
+  async function atualizarVigencia(p, fimMs, ref) {
+    const config = d.config();
+    const token = p.split === true ? await tokenDoSplit(p) : config.accessToken;
+    if (!token) return false;
+    const caminho = `/checkout/preferences/${encodeURIComponent(p.mpPreferenceId)}`;
+    const consulta = await mercadoPago(caminho, { token });
+    const pref = consulta.dados;
+    const coletor = idMp(pref?.collector_id);
+    const mesmoColetor = coletor && (p.mpCollectorId ? p.mpCollectorId === coletor : config.testeVendedores?.includes(coletor));
+    if (!consulta.ok || pref.id !== p.mpPreferenceId || pref.external_reference !== p.id || !mesmoColetor) return false;
+    const fimRemoto = Date.parse(pref.expiration_date_to);
+    if (!(pref.expires === true && Number.isFinite(fimRemoto) && fimRemoto <= fimMs)) {
+      const inicioOriginal = Date.parse(pref.expiration_date_from || pref.date_created);
+      const inicioMs = Number.isFinite(inicioOriginal) ? Math.min(inicioOriginal, fimMs - 1000) : fimMs - 1000;
+      const fim = new Date(fimMs).toISOString();
+      const atualizada = await mercadoPago(caminho, {
+        method: 'PUT', token, body: {
+          expires: true, expiration_date_from: new Date(inicioMs).toISOString(), expiration_date_to: fim
+        }
+      });
+      const confirmado = Date.parse(atualizada.dados?.expiration_date_to);
+      if (!atualizada.ok || atualizada.dados?.expires !== true || !Number.isFinite(confirmado) || confirmado > fimMs) return false;
+    }
+    await ref.update({ mpCollectorId: coletor, checkoutVenceEm: new Date(fimMs), ...(fimMs <= d.agora().getTime() ? { checkoutEncerradoEm: d.agora() } : {}) });
+    return true;
+  }
+
+  async function conferirCheckoutSemPagamento(db, p) {
+    if (!preferenciaSemCobranca(p) || p.checkoutSemPagamentoEm || !p.mpCollectorId) return;
+    const token = p.split === true ? await tokenDoSplit(p) : d.config().accessToken;
+    if (!token) return;
+    const titular = await mercadoPago('/users/me', { token });
+    if (!titular.ok || idMp(titular.dados?.id) !== p.mpCollectorId) return;
+    const pesquisa = await pesquisarPagamentos(p.id, token);
+    if (!pesquisa) return;
+    if (pesquisa.paging?.total !== 0 || pesquisa.results.length !== 0) {
+      for (const item of pesquisa.results) {
+        if (item?.external_reference === p.id) await aplicarPagamentoMp(db, item);
+      }
+      return;
+    }
+    const ref = db.collection('pagamentos').doc(p.id);
+    await db.runTransaction(async tx => {
+      const atual = (await tx.get(ref)).data();
+      if (preferenciaSemCobranca(atual) && atual.checkoutEncerradoEm && !atual.checkoutSemPagamentoEm) {
+        // Esta varredura atua depois do prazo da carona e não autoriza reemissão.
+        tx.update(ref, { checkoutSemPagamentoEm: d.agora() });
+      }
+    });
+  }
+
+  async function varrerCheckouts() {
+    const db = banco();
+    let cursor;
+    for (;;) {
+      const consulta = db.collection('pagamentos').orderBy(FieldPath.documentId()).limit(100);
+      const { docs } = await (cursor ? consulta.startAfter(cursor) : consulta).get();
+      for (const doc of docs) {
+        const p = { ...doc.data(), id: doc.id };
+        if (!p.mpPreferenceId || p.ambiente !== 'TESTE' || !ID_SEGURO.test(p.caronaId || '')) continue;
+        if (p.checkoutEncerradoEm && (!preferenciaSemCobranca(p) || p.checkoutSemPagamentoEm)) continue;
+        const c = (await db.collection('caronas').doc(p.caronaId).get()).data();
+        const agora = d.agora().getTime();
+        if (p.checkoutEncerradoEm) {
+          if (c && caronaPrazoDeInicioEncerrado(c, agora)) {
+            try { await conferirCheckoutSemPagamento(db, p); } catch { /* mantém a pendência até confirmar */ }
+          }
+          continue;
+        }
+        const partida = millis(c?.dataHoraSaida);
+        const inicio = millis(c?.iniciadaEm);
+        const encerrar = Boolean(p.mpPaymentId) || ['APROVADO', 'RECUSADO', 'CANCELADO'].includes(p.status) || c?.encerrandoCheckouts === true
+          || ['EM_ANDAMENTO', 'CONCLUIDA', 'CANCELADA', 'EXPIRADA'].includes(c?.status);
+        if (!encerrar && partida === null && inicio === null) continue;
+        const fim = Math.min(partida ?? Infinity, inicio ?? Infinity, encerrar ? agora : Infinity);
+        if (millis(p.checkoutVenceEm) !== null && millis(p.checkoutVenceEm) <= agora && millis(p.checkoutVenceEm) <= fim) {
+          await doc.ref.update({ checkoutEncerradoEm: d.agora() });
+          continue;
+        }
+        try { await programarCheckout(p, fim, db); } catch { /* tenta novamente na próxima varredura */ }
+      }
+      if (docs.length < 100) return;
+      cursor = docs.at(-1);
+    }
   }
 
   async function criarPreferencia(req, res) {
@@ -242,22 +577,96 @@ export function criarTratadorPagamentos(deps = {}) {
     if (!valores || valores.baseCentavos < MINIMO_CENTAVOS) falhar(422, 'O valor-base mínimo para pagamento é R$ 2,50.');
     if (valores.baseCentavos > MAXIMO_CENTAVOS) falhar(422, 'Valor-base acima do limite permitido no ambiente de teste.');
 
-    const jaPago = await db.collection('pagamentos').where('solicitacaoId', '==', solicitacaoId).where('status', '==', 'APROVADO').limit(1).get();
-    if (jaPago.docs.length) falhar(409, 'Esta solicitação já foi paga.');
+    const pagamentosDoPedido = db.collection('pagamentos').where('solicitacaoId', '==', solicitacaoId);
+    function conferirTentativas(docs) {
+      const existente = pagamentoQueBloqueiaCheckout(docs.map(doc => doc.data()));
+      if (existente) falhar(409, existente.status === 'APROVADO' ? 'Esta solicitação já foi paga.' : 'Já existe um pagamento desta carona. Consulte o resultado antes de tentar novamente.');
+    }
+    const tentativas = (await pagamentosDoPedido.get()).docs;
+    const anterior = pagamentoQueBloqueiaCheckout(tentativas.map(doc => ({ ...doc.data(), id: doc.id })));
+    if (anterior) {
+      const confira = anterior.passageiroUid === uid && anterior.caronaId === caronaId
+        ? await conferirPreferenciaAnterior(db, anterior, config) : null;
+      if (confira?.url) {
+        const caronaAtual = (await db.collection('caronas').doc(caronaId).get()).data();
+        const pedidoAtual = (await db.collection('solicitacoes_caronas').doc(solicitacaoId).get()).data();
+        const atual = pagamentoQueBloqueiaCheckout((await pagamentosDoPedido.get()).docs.map(doc => ({ ...doc.data(), id: doc.id })));
+        const agora = d.agora().getTime();
+        const fimGravado = millis(atual?.checkoutVenceEm);
+        if (atual?.id !== anterior.id || !preferenciaSemCobranca(atual) || atual.checkoutEncerradoEm
+          || pedidoAtual?.status !== 'ACEITA' || !caronaAceitaPagamento(caronaAtual, agora) || confira.fim <= agora
+          || confira.fim > millis(caronaAtual.dataHoraSaida) || (fimGravado !== null && confira.fim > fimGravado)) {
+          falhar(409, 'O checkout anterior não está mais disponível. Atualize a situação do pagamento.');
+        }
+        respostaCheckout(res, 200, anterior, confira.url);
+        return;
+      }
+      if (!confira?.expirada) {
+        if (preferenciaSemCobranca(anterior) && (anterior.split === true) !== (config.splitAtivo === true)) {
+          falhar(409, 'A preferência anterior foi criada em outro modo de teste. Aguarde a expiração e atualize a situação antes de tentar novamente.');
+        }
+        conferirTentativas(tentativas);
+      }
+    }
 
     // Split 1:1 (desligado por padrão): usa a conta OAuth do motorista e marketplace_fee.
     let split = null;
     if (config.splitAtivo) {
-      if (config.tarifaBp === null) falhar(503, 'Split de pagamentos não configurado (tarifa estimada ausente).');
+      const metodo = config.metodoSplit || 'PIX';
+      const meios = meiosDoSplit(metodo);
+      if (!meios || (metodo === 'PIX' && config.restringirPix !== true)) falhar(503, 'Configure um meio de teste válido para o split.');
+      const tarifaBp = { PIX: config.tarifaBp, CARTAO: config.tarifaCartaoBp, SALDO: config.tarifaSaldoBp }[metodo];
+      if (!Number.isSafeInteger(tarifaBp)) falhar(503, 'Configure a tarifa estimada do meio escolhido para o split.');
+      if (!config.compradoresSplit?.size || !config.testeCompradores?.length) {
+        falhar(503, 'Configure o vínculo entre o passageiro e o comprador de teste no servidor.');
+      }
+      const comprador = config.compradoresSplit.get(uid);
+      if (!comprador || !config.testeCompradores.includes(comprador)) falhar(403, 'Este passageiro não está autorizado para o teste de split.');
       const conta = await oauth.obterContaMotorista(dadosCarona.motoristaUid);
       if (!conta) falhar(409, 'O motorista ainda não vinculou a conta do Mercado Pago.');
-      const calculo = calcularSplit({ baseCentavos: valores.baseCentavos, taxaCentavos: valores.taxaCentavos, tarifaBp: config.tarifaBp });
+      if (!idMp(conta.collectorId) || !conta.accessToken?.startsWith('TEST-') || comprador === conta.collectorId) {
+        falhar(403, 'O split exige contas de teste distintas e uma credencial sandbox do motorista.');
+      }
+      const calculo = calcularSplit({ baseCentavos: valores.baseCentavos, taxaCentavos: valores.taxaCentavos, tarifaBp });
       if (!calculo.viavel) falhar(422, 'Valor insuficiente para dividir o pagamento.');
-      split = { calculo, conta };
+      const titular = await mercadoPago('/users/me', { token: conta.accessToken });
+      if (!titular.ok || idMp(titular.dados?.id) !== conta.collectorId) {
+        falhar(403, 'Não foi possível confirmar a conta de teste vinculada ao motorista.');
+      }
+      split = { calculo, conta, comprador, metodo, meios, tarifaBp };
+    }
+
+    let coletorTeste = null;
+    let demonstracao = null;
+    if (!split && config.meioDemonstracao) {
+      const metodo = config.meioDemonstracao;
+      if (!['SALDO', 'CARTAO'].includes(metodo) || !config.testeVendedores?.length || !config.testeCompradores?.length) {
+        falhar(503, 'Configure o meio e as contas autorizadas da demonstração sem split.');
+      }
+      const comprador = config.compradoresSplit?.get(uid);
+      if (!comprador || !config.testeCompradores.includes(comprador)) {
+        falhar(403, 'Este passageiro não está autorizado para a demonstração sem split.');
+      }
+      demonstracao = { metodo, comprador };
+    }
+    if (!split && !config.testeVendedores?.length && !config.accessToken.startsWith('TEST-')) {
+      falhar(503, 'Configure os IDs de teste antes de criar pagamentos com esta credencial.');
+    }
+    if (!split && config.testeVendedores?.length) {
+      if (!config.testeCompradores?.length) falhar(503, 'Configure o comprador de teste autorizado.');
+      const titular = await mercadoPago('/users/me', { token: config.accessToken });
+      coletorTeste = idMp(titular.dados?.id);
+      if (!titular.ok || !config.testeVendedores.includes(coletorTeste)) falhar(503, 'As credenciais não correspondem a um vendedor de teste autorizado.');
+      if (demonstracao && (demonstracao.comprador === coletorTeste || titular.dados.site_id !== 'MLB'
+        || !Array.isArray(titular.dados.tags) || !titular.dados.tags.includes('test_user'))) {
+        falhar(503, 'O Mercado Pago não confirmou o vendedor brasileiro de teste da demonstração.');
+      }
     }
 
     const ref = db.collection('pagamentos').doc();
     const pagamentoId = ref.id;
+    const partida = millis(dadosCarona.dataHoraSaida);
+    const venceEm = Math.min(partida, d.agora().getTime() + VIGENCIA_CHECKOUT_MS);
     const corpoPreferencia = {
       items: [{
         id: caronaId,
@@ -267,17 +676,16 @@ export function criarTratadorPagamentos(deps = {}) {
         unit_price: reais(valores.totalCentavos)
       }],
       external_reference: pagamentoId,
-      statement_descriptor: 'HITCHHIKE'
+      statement_descriptor: 'HITCHHIKE',
+      expires: true,
+      expiration_date_from: d.agora().toISOString(),
+      expiration_date_to: new Date(venceEm).toISOString()
     };
     if (split) {
       corpoPreferencia.marketplace_fee = reais(split.calculo.marketplaceFeeCentavos);
-      if (config.restringirPix) {
-        // Pendente de validação prática: tipos excluídos para deixar apenas Pix (bank_transfer).
-        corpoPreferencia.payment_methods = {
-          excluded_payment_types: ['credit_card', 'debit_card', 'ticket', 'atm', 'prepaid_card', 'account_money']
-        };
-      }
+      corpoPreferencia.payment_methods = split.meios;
     }
+    if (demonstracao) corpoPreferencia.payment_methods = meiosDoSplit(demonstracao.metodo);
     if (/^https:\/\/[^\s/]+/.test(config.baseUrl)) {
       // No split o pid indica qual conta de motorista consultar; a aprovação continua dependendo da assinatura e da API.
       corpoPreferencia.notification_url = `${config.baseUrl}/api/pagamentos/webhook${split ? `?pid=${pagamentoId}` : ''}`;
@@ -285,15 +693,8 @@ export function criarTratadorPagamentos(deps = {}) {
       corpoPreferencia.back_urls = { success: retorno, pending: retorno, failure: retorno };
       corpoPreferencia.auto_return = 'approved';
     }
-    const criada = await mercadoPago('/checkout/preferences', { method: 'POST', body: corpoPreferencia, chaveIdempotencia: pagamentoId, token: split?.conta.accessToken });
-    const urlCheckout = criada.dados?.[config.urlCheckout];
-    if (!criada.ok || typeof criada.dados?.id !== 'string' || typeof urlCheckout !== 'string') {
-      console.error(`Mercado Pago recusou a criação da preferência (HTTP ${criada.status}).`);
-      falhar(502, 'Não foi possível criar o checkout de teste. Tente novamente.');
-    }
-
     const agora = d.agora();
-    await ref.set({
+    const reserva = {
       id: pagamentoId,
       caronaId,
       solicitacaoId,
@@ -309,38 +710,116 @@ export function criarTratadorPagamentos(deps = {}) {
       moeda: 'BRL',
       ambiente: 'TESTE',
       status: 'PENDENTE',
-      mpPreferenceId: criada.dados.id,
+      mpPreferenceId: null,
       mpPaymentId: null,
       mpStatus: null,
+      checkoutEmCriacao: true,
+      checkoutVenceEm: null,
       ...(split ? {
         split: true,
         mpCollectorId: split.conta.collectorId,
+        mpPayerId: split.comprador,
+        splitPreferenciaConfirmada: false,
         marketplaceFeeCentavos: split.calculo.marketplaceFeeCentavos,
         tarifaEstimadaCentavos: split.calculo.tarifaEstimadaCentavos,
-        tarifaEstimadaBp: config.tarifaBp,
+        tarifaEstimadaBp: split.tarifaBp,
         motoristaPrevistoCentavos: split.calculo.motoristaPrevistoCentavos,
-        somentePix: config.restringirPix,
+        somentePix: split.metodo === 'PIX',
+        splitMetodo: split.metodo,
         reconciliacao: 'PENDENTE',
         divergenciaFinanceira: false
-      } : { split: false }),
+      } : {
+        split: false,
+        ...(coletorTeste ? { mpCollectorId: coletorTeste } : {}),
+        ...(demonstracao ? { demonstracaoMetodo: demonstracao.metodo, mpPayerId: demonstracao.comprador } : {})
+      }),
       criadoEm: agora,
       atualizadoEm: agora
+    };
+    await db.runTransaction(async tx => {
+      const caronaAtual = await tx.get(db.collection('caronas').doc(caronaId));
+      const pedidoRef = db.collection('solicitacoes_caronas').doc(solicitacaoId);
+      const pedidoAtual = await tx.get(pedidoRef);
+      const anteriores = await tx.get(pagamentosDoPedido);
+      if (!caronaAtual.exists || !caronaAceitaPagamento(caronaAtual.data(), d.agora().getTime())
+        || millis(caronaAtual.data().dataHoraSaida) !== partida || caronaAtual.data().valor !== dadosCarona.valor
+        || pedidoAtual.data()?.status !== 'ACEITA') falhar(409, 'O prazo para pagar esta carona foi encerrado.');
+      conferirTentativas(anteriores.docs);
+      // O mesmo documento de solicitação serializa criações concorrentes, inclusive em instâncias diferentes.
+      tx.update(pedidoRef, { ultimoCheckoutId: pagamentoId });
+      tx.set(ref, reserva);
     });
-    // Condição de corrida com o cancelamento: o cancelamento só prossegue sem pagamentos em aberto, e o pagamento
-    // só é entregue ao app se a carona continuar elegível depois de registrado. Caso contrário o registro é encerrado.
+
+    let criada;
+    const caronaAntesDoEnvio = (await db.collection('caronas').doc(caronaId).get()).data();
+    const checkoutBloqueado = !caronaAceitaPagamento(caronaAntesDoEnvio, d.agora().getTime());
+    if (checkoutBloqueado) {
+      criada = { ok: false, status: 400 };
+    } else {
+      try {
+        criada = await mercadoPago('/checkout/preferences', { method: 'POST', body: corpoPreferencia, chaveIdempotencia: pagamentoId, token: split?.conta.accessToken });
+      } catch { /* Resposta ambígua: a reserva impede uma segunda criação. */ }
+    }
+    const expiracao = Date.parse(criada?.dados?.expiration_date_to);
+    const vigenciaConfirmada = criada?.dados?.expires === true && Number.isFinite(expiracao) && expiracao <= venceEm;
+    const prefId = typeof criada?.dados?.id === 'string' ? criada.dados.id : null;
+    if (!criada?.ok || !prefId) {
+      const rejeitada = criada && [400, 401, 403, 404, 422].includes(criada.status);
+      await db.runTransaction(async tx => {
+        const p = (await tx.get(ref)).data();
+        tx.update(ref, {
+          checkoutEmCriacao: false, checkoutIncerto: !rejeitada,
+          ...(p.status === 'PENDENTE' && !p.mpPaymentId ? { status: rejeitada ? 'RECUSADO' : 'DIVERGENTE' } : {}),
+          atualizadoEm: d.agora()
+        });
+      });
+      if (checkoutBloqueado) falhar(409, 'O prazo para pagar esta carona foi encerrado.');
+      console.warn('Criação de checkout de teste não confirmada.', { http: criada?.status ?? null, modo: modoCheckout(reserva), rejeitada: Boolean(rejeitada) });
+      falhar(502, rejeitada ? 'Não foi possível criar o checkout de teste. Tente novamente.' : 'O checkout anterior precisa de conferência antes de uma nova tentativa.');
+    }
+    const campoCheckout = split ? 'sandbox_init_point' : config.urlCheckout;
+    const urlCheckout = urlCheckoutMp(criada.dados?.[campoCheckout], prefId, campoCheckout);
+    const splitConfirmado = split && Boolean(urlCheckout) && vigenciaConfirmada
+      && idMp(criada.dados.collector_id) === split.conta.collectorId
+      && criada.dados.external_reference === pagamentoId
+      && criada.dados.marketplace_fee === corpoPreferencia.marketplace_fee;
+    const demonstracaoConfirmada = !demonstracao || (idMp(criada.dados.collector_id) === coletorTeste
+      && criada.dados.external_reference === pagamentoId && criada.dados.marketplace_fee === 0);
+    const checkoutDisponivel = await db.runTransaction(async tx => {
+      const atual = (await tx.get(ref)).data();
+      const disponivel = atual.status === 'PENDENTE' && !atual.mpPaymentId;
+      tx.update(ref, {
+        mpPreferenceId: prefId, checkoutEmCriacao: false,
+        checkoutVenceEm: vigenciaConfirmada ? new Date(expiracao) : null, atualizadoEm: d.agora(),
+        ...(split ? { splitPreferenciaConfirmada: splitConfirmado } : {}),
+        ...(disponivel ? { status: 'PREFERENCIA_CRIADA' } : {})
+      });
+      return disponivel;
+    });
+    if (split && !splitConfirmado) {
+      console.warn('Preferência de teste com split não confirmada.', { http: criada.status, vigenciaConfirmada, urlConfirmada: Boolean(urlCheckout) });
+      void programarCheckout({ id: pagamentoId, ambiente: 'TESTE' }, d.agora().getTime(), db).catch(() => {});
+      falhar(502, 'O Mercado Pago não confirmou a preferência sandbox com split. Consulte a cobrança existente.');
+    }
+    if (!vigenciaConfirmada || typeof urlCheckout !== 'string' || !demonstracaoConfirmada) {
+      if (demonstracao && !demonstracaoConfirmada) {
+        void programarCheckout({ id: pagamentoId, ambiente: 'TESTE' }, d.agora().getTime(), db).catch(() => {});
+      }
+      console.warn('Checkout de teste com resposta inconclusiva.', { http: criada.status, vigenciaConfirmada, urlConfirmada: Boolean(urlCheckout) });
+      falhar(502, 'O Mercado Pago não confirmou os dados do checkout. Consulte a cobrança existente antes de tentar novamente.');
+    }
     const caronaDepois = await db.collection('caronas').doc(caronaId).get();
     if (!caronaDepois.exists || !caronaAceitaPagamento(caronaDepois.data() || {}, d.agora().getTime())) {
-      await ref.update({ status: 'CANCELADO', mpStatusDetail: 'carona_indisponivel', atualizadoEm: d.agora() });
-      falhar(409, 'Esta carona foi cancelada enquanto o checkout era criado. Nenhum pagamento foi iniciado.');
+      void programarCheckout({ id: pagamentoId, ambiente: 'TESTE' }, d.agora().getTime(), db).catch(() => {});
+      falhar(409, 'O prazo da carona encerrou durante a criação do checkout. Consulte o pagamento registrado.');
     }
-    json(res, 201, {
-      pagamentoId,
-      checkoutUrl: urlCheckout,
-      valorBase: reais(valores.baseCentavos),
-      taxa: reais(valores.taxaCentavos),
-      total: reais(valores.totalCentavos),
-      status: 'PENDENTE'
-    });
+    const atual = pagamentoQueBloqueiaCheckout((await pagamentosDoPedido.get()).docs.map(doc => ({ ...doc.data(), id: doc.id })));
+    if (!checkoutDisponivel || atual?.id !== pagamentoId || !preferenciaSemCobranca(atual)
+      || atual.checkoutEncerradoEm || expiracao <= d.agora().getTime()) {
+      void programarCheckout({ id: pagamentoId, ambiente: 'TESTE' }, d.agora().getTime(), db).catch(() => {});
+      falhar(409, 'O checkout não está mais disponível. Atualize a situação do pagamento.');
+    }
+    respostaCheckout(res, 201, reserva, urlCheckout);
   }
 
   async function consultarStatus(req, res, pagamentoId) {
@@ -351,24 +830,33 @@ export function criarTratadorPagamentos(deps = {}) {
     const inicial = doc.exists ? doc.data() || {} : null;
     if (!inicial || (inicial.passageiroUid !== uid && inicial.motoristaUid !== uid)) falhar(404, 'Pagamento não encontrado.');
     let consultaMp = 'nao_necessaria';
-    if (inicial.status !== 'APROVADO' && inicial.passageiroUid === uid) {
+    const precisaConciliar = inicial.status !== 'APROVADO' || (inicial.split === true && inicial.reconciliacao === 'INDISPONIVEL');
+    if (precisaConciliar && inicial.passageiroUid === uid) {
       try {
         let token = d.config().accessToken;
-        if (inicial.split === true) token = (await oauth.obterContaMotorista(inicial.motoristaUid))?.accessToken || '';
-        consultaMp = token && (await reconciliarPorReferencia(db, pagamentoId, token)) ? 'ok' : 'indisponivel';
+        if (inicial.split === true) token = await tokenDoSplit(inicial);
+        consultaMp = token && (await reconciliarExistente(db, pagamentoId, inicial, token)) ? 'ok' : 'indisponivel';
+        if (consultaMp === 'ok') void encerrarCheckoutComPagamentoRegistrado(db, pagamentoId).catch(() => {});
       } catch {
         consultaMp = 'indisponivel';
       }
       doc = await ref.get();
     }
+    if (inicial.passageiroUid === uid && doc.data()?.reembolso) {
+      try {
+        if (await reembolsos.processar(pagamentoId, 'consulta')) doc = await ref.get();
+      } catch { consultaMp = 'indisponivel'; }
+    }
     const p = doc.data() || {};
     json(res, 200, {
       pagamentoId,
-      status: p.status,
+      modoCheckout: modoCheckout(p),
+      status: statusPagamentoExibicao(p, d.agora().getTime()),
       valorBase: p.valorBase,
       taxa: p.taxa,
       total: p.total,
       mpStatus: p.mpStatus ?? null,
+      reembolso: reembolsoPublico(p.reembolso),
       atualizadoEm: data(p.atualizadoEm)?.toISOString() ?? null,
       consultaMp
     });
@@ -397,25 +885,38 @@ export function criarTratadorPagamentos(deps = {}) {
     // Pagamentos em split pertencem à conta do motorista: a consulta usa o token dele (via pid).
     let token = config.accessToken;
     const pid = url.searchParams.get('pid');
-    if (pid && ID_SEGURO.test(pid)) {
-      const alvo = await db.collection('pagamentos').doc(pid).get();
-      if (alvo.exists && alvo.data()?.split === true) {
-        try { token = (await oauth.obterContaMotorista(alvo.data().motoristaUid))?.accessToken || ''; } catch { token = ''; }
+    if (pid !== null) {
+      if (!ID_SEGURO.test(pid)) {
+        json(res, 200, { ok: true, ignorado: 'referencia_split_invalida' });
+        return;
       }
+      const alvo = await db.collection('pagamentos').doc(pid).get();
+      if (alvo.data()?.split !== true) {
+        json(res, 200, { ok: true, ignorado: 'referencia_split_invalida' });
+        return;
+      }
+      try { token = await tokenDoSplit(alvo.data()); } catch { token = ''; }
     }
     if (!token) falhar(503, 'Pagamentos de teste não configurados.');
     let consulta;
     try { consulta = await mercadoPago(`/v1/payments/${dataId}`, { token }); } catch { consulta = null; }
     if (!consulta || consulta.status >= 500 || consulta.status === 429) falhar(502, 'Mercado Pago indisponível. Tente novamente.');
-    if (!consulta.ok || !consulta.dados) {
+    if (!consulta.ok || idMp(consulta.dados?.id) !== dataId) {
       json(res, 200, { ok: true, ignorado: 'pagamento_nao_encontrado' });
       return;
     }
+    const referencia = consulta.dados.external_reference;
+    if ((pid !== null && referencia !== pid) || (pid === null && typeof referencia === 'string'
+      && ID_SEGURO.test(referencia) && (await db.collection('pagamentos').doc(referencia).get()).data()?.split === true)) {
+      json(res, 200, { ok: true, ignorado: 'referencia_split_invalida' });
+      return;
+    }
     const resultado = await aplicarPagamentoMp(db, consulta.dados);
+    if (resultado.status) void encerrarCheckoutComPagamentoRegistrado(db, consulta.dados.external_reference).catch(() => {});
     json(res, 200, { ok: true, resultado: resultado.ignorado || resultado.status });
   }
 
-  return async function tratarPagamentos(req, res, url) {
+  const tratar = async function tratarPagamentos(req, res, url) {
     const caminho = url.pathname;
     try {
       let status;
@@ -449,6 +950,16 @@ export function criarTratadorPagamentos(deps = {}) {
     }
     return true;
   };
+  tratar.programarCheckout = programarCheckout;
+  tratar.conferirCheckoutSemCobranca = async p => {
+    if (!await programarCheckout(p, d.agora().getTime())) return false;
+    return (await conferirPreferenciaAnterior(banco(), p, d.config()))?.expirada === true;
+  };
+  tratar.varrerCheckouts = varrerCheckouts;
+  tratar.varrerReembolsos = reembolsos.varrer;
+  tratar.tentarReembolso = (id, autor) => reembolsos.processar(id, 'manual', autor);
+  tratar.reembolsosHabilitados = () => d.config().reembolsosAtivos === true;
+  return tratar;
 }
 
 export const tratarPagamentos = criarTratadorPagamentos();

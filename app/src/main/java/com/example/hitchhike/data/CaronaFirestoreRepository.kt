@@ -3,10 +3,10 @@ package com.example.hitchhike.data
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 
-class CaronaFirestoreRepository {
-
-    private val db = FirebaseFirestore.getInstance()
-    private val auth = FirebaseAuth.getInstance()
+class CaronaFirestoreRepository(
+    private val db: FirebaseFirestore = FirebaseFirestore.getInstance(),
+    private val auth: FirebaseAuth = FirebaseAuth.getInstance()
+) {
 
     fun publicar(
         carona: CaronaFirestore,
@@ -57,7 +57,9 @@ class CaronaFirestoreRepository {
                 condutorValidado = perfil.getBoolean("condutorValidado") == true,
                 papelAtivo = perfil.getString("papelAtivo"),
                 cnhValidade = perfil.getString("cnhValidade"),
-                cnhRevisaoNecessaria = perfil.getBoolean("cnhRevisaoNecessaria") == true
+                cnhRevisaoNecessaria = perfil.getBoolean("cnhRevisaoNecessaria") == true,
+                tipoHabilitacao = perfil.getString("cnhTipoHabilitacao"),
+                categoriaCnh = perfil.getString("cnhCategoria")
             )
             if (!elegibilidade.apto) {
                 throw IllegalStateException(ElegibilidadeMotorista.mensagemBloqueio(elegibilidade.estado))

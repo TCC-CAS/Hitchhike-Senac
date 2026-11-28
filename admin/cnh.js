@@ -1,6 +1,18 @@
+import { compararNomesIdentidade } from './public/cnhIdentidade.js';
+export { compararNomesIdentidade, normalizarNomeIdentidade } from './public/cnhIdentidade.js';
+
 // Regras da plataforma; não são uma consulta ao Detran.
 export const CATEGORIAS_VALIDAS = ['A', 'B', 'AB', 'C', 'AC', 'D', 'AD', 'E', 'AE', 'ACC'];
-export const CATEGORIAS_CARONA_AUTOMOVEL = ['B', 'AB', 'C', 'AC', 'D', 'AD', 'E', 'AE'];
+export const TIPOS_HABILITACAO = ['DEFINITIVA', 'PPD', 'NAO_IDENTIFICADA'];
+export const CATEGORIA_CARONA = 'B';
+
+export function normalizarTipoHabilitacao(tipo) {
+  if (typeof tipo !== 'string') return 'NAO_IDENTIFICADA';
+  const limpo = tipo.trim().toUpperCase();
+  if (limpo === 'DEFINITIVA') return 'DEFINITIVA';
+  if (limpo === 'PPD' || limpo === 'PROVISORIA' || limpo === 'PERMISSAO') return 'PPD';
+  return 'NAO_IDENTIFICADA';
+}
 
 export function hojeSP(agora = new Date()) {
   const p = new Intl.DateTimeFormat('en-CA', {timeZone:'America/Sao_Paulo',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(agora);
@@ -10,37 +22,41 @@ export function hojeSP(agora = new Date()) {
 export function dataValida(v) {
   return typeof v==='string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v+'T12:00:00Z')) && new Date(v+'T12:00:00Z').toISOString().slice(0,10)===v;
 }
-export function normalizarNomeIdentidade(nome) {
-  if (typeof nome !== 'string') return '';
-  return nome
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toUpperCase()
-    .replace(/[^A-Z\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-export function compararNomesIdentidade(nomeExtraido, nomeCadastrado) {
-  const extraido = normalizarNomeIdentidade(nomeExtraido);
-  const cadastrado = normalizarNomeIdentidade(nomeCadastrado);
-  if (!extraido) return { status: 'ausente', compativel: false, divergente: false, extraido, cadastrado };
-  if (!cadastrado) return { status: 'cadastro_ausente', compativel: false, divergente: false, extraido, cadastrado };
-  if (extraido === cadastrado) return { status: 'compativel', compativel: true, divergente: false, extraido, cadastrado };
-  return { status: 'divergente', compativel: false, divergente: true, extraido, cadastrado };
-}
 export function avaliarCnh(cnh, hoje=hojeSP()) {
   if (!cnh || !dataValida(cnh.validade)) return {situacao:'revisao',dias:null,apta:false};
   const dias=Math.round((Date.parse(cnh.validade+'T12:00:00Z')-Date.parse(hoje+'T12:00:00Z'))/86400000);
   if(dias<0)return {situacao:'vencida',dias,apta:false};
-  const apta=cnh.documentoConferido===true&&cnh.qrConferidoVio===true&&CATEGORIAS_CARONA_AUTOMOVEL.includes(cnh.categoria);
-  return {situacao:!apta?'revisao':dias<=30?'vence_em_breve':'conferida',dias,apta};
+  const tipo=normalizarTipoHabilitacao(cnh.tipoHabilitacao);
+  if(tipo==='PPD')return {situacao:'revisao',dias,apta:false,provisoria:true,tipoHabilitacao:'PPD'};
+  if(tipo!=='DEFINITIVA')return {situacao:'revisao',dias,apta:false,tipoNaoIdentificado:true,tipoHabilitacao:'NAO_IDENTIFICADA'};
+  const apta=cnh.documentoConferido===true&&cnh.qrConferidoVio===true&&cnh.categoria===CATEGORIA_CARONA;
+  return {situacao:!apta?'revisao':dias<=30?'vence_em_breve':'conferida',dias,apta,tipoHabilitacao:'DEFINITIVA'};
 }
 export function validarConferencia(b) {
   if(typeof b.nome!=='string'||b.nome.trim().length<3||b.nome.length>200)throw Object.assign(Error('Informe o nome conferido no documento.'),{status:400});
   if(!dataValida(b.validade))throw Object.assign(Error('Data de validade inválida.'),{status:400});
   if(!CATEGORIAS_VALIDAS.includes(b.categoria))throw Object.assign(Error('Categoria inválida.'),{status:400});
+  const tipoRaw=b.tipoHabilitacao===undefined||b.tipoHabilitacao===''?'NAO_IDENTIFICADA':String(b.tipoHabilitacao).trim().toUpperCase();
+  if(!TIPOS_HABILITACAO.includes(tipoRaw))throw Object.assign(Error('Informe o tipo de habilitação (DEFINITIVA, PPD ou NAO_IDENTIFICADA).'),{status:400});
   if(typeof b.observacao!=='string'||b.observacao.trim().length<5||b.observacao.length>1000)throw Object.assign(Error('Informe o parecer com 5 a 1.000 caracteres.'),{status:400});
-  return {nome:b.nome.trim(),categoria:b.categoria,validade:b.validade,documentoConferido:b.documentoConferido===true,qrConferidoVio:b.qrConferidoVio===true,observacao:b.observacao.trim(),divergenciaIdentidadeConfirmada:b.divergenciaIdentidadeConfirmada===true};
+  return {nome:b.nome.trim(),categoria:b.categoria,tipoHabilitacao:tipoRaw,validade:b.validade,documentoConferido:b.documentoConferido===true,qrConferidoVio:b.qrConferidoVio===true,observacao:b.observacao.trim(),divergenciaIdentidadeConfirmada:b.divergenciaIdentidadeConfirmada===true};
+}
+export function detectarTipoHabilitacaoTexto(texto) {
+  const normal = String(texto ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  // Na CNH brasileira a coluna de cabeçalho traz "PERMISSAO" e na caixa de status aparece "P", "PPD" ou "D"/"DEFINITIVA".
+  // Só sinalizamos PPD quando houver menção explícita a PPD / PERMISSAO PARA DIRIGIR / HABILITACAO PROVISORIA
+  // ou indicador isolado de Permissão fora do rótulo padrão impresso.
+  if (/\bPPD\b|PERMISSAO\s+PARA\s+DIRIGIR|HABILITACAO\s+PROVISORIA|\bPROVISORIA\b/.test(normal)) {
+    return 'PPD';
+  }
+  const semRotuloPadrao = normal
+    .replace(/PERMISSAO\s*[/|]?\s*ACC/g, ' ')
+    .replace(/PERMISSAO\s+CAT(?:EGORIA)?\.?\s*HAB/g, ' ');
+  if (/\bDEFINITIVA\b/.test(semRotuloPadrao)) return 'DEFINITIVA';
+  return '';
 }
 export function sugerirCnh(texto,confidence=0) {
   const linhas=String(texto).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().split(/\r?\n/).map(x=>x.trim());
@@ -59,11 +75,12 @@ export function sugerirCnh(texto,confidence=0) {
   const datas=[...candidato.matchAll(dataRegex)].map(m=>`${m[3]}-${m[2]}-${m[1]}`).filter(dataValida);
   const nomeLinha=linhas.findIndex(x=>/\bNOME\b/.test(x));
   const nome=nomeLinha<0?'':linhas[nomeLinha].replace(/^.*?\bNOME\b\s*[:.-]?\s*/,'').replace(/E SOBRENOME.*/,'').trim()||linhas[nomeLinha+1]||'';
-  const categoria=proximo(/CAT(?:EGORIA)?\.?\s*(?:HAB|HABILITACAO)/).match(/(?:HAB(?:ILITACAO)?\.?\s*[:.-]?\s*)(AB|AC|AD|AE|ACC|A|B|C|D|E)\b/)?.[1]||'';
+  const categoria=proximo(/CAT(?:EGORIA)?\.?\s*(?:HAB|HABILITACAO)/).match(/(?:HAB(?:ILITACAO)?\.?\s*[:.-]?\s*)(AB|AC|AD|AE|ACC|A|B|C|D|E)\b(?!\s*[/+&-]\s*(?:ACC|[ABCDE])\b)/)?.[1]||'';
+  const tipoDetectado=detectarTipoHabilitacaoTexto(texto);
   const confianca=Number.isFinite(confidence)?confidence:0;
   const baixaConfianca=confianca<70;
   const nomeLimpo=/^[A-Z][A-Z '\-]{2,199}$/.test(nome)?nome:'';
-  const sugestoes=baixaConfianca?{nome:'',categoria:'',validade:''}:{nome:nomeLimpo,categoria,validade:datas.length===1?datas[0]:''};
+  const sugestoes=baixaConfianca?{nome:'',categoria:'',validade:'',...(tipoDetectado?{tipoHabilitacao:tipoDetectado}:{})}:{nome:nomeLimpo,categoria,validade:datas.length===1?datas[0]:'',...(tipoDetectado?{tipoHabilitacao:tipoDetectado}:{})};
   return {sugestoes,confianca,revisaoNecessaria:true,mensagem:(baixaConfianca?'Leitura inconclusiva: confiança baixa; preencha os campos manualmente. ':'Sugestões de OCR. ')+(sugestoes.validade?'Confira a validade sugerida no documento. ':'Validade não identificada com segurança; confira e preencha manualmente. ')+'Confira documento e QR no Vio. OCR não comprova autenticidade.'};
 }
 
@@ -102,23 +119,29 @@ export function construirPreAnalise({ ocrResultado, nomeCadastrado = '', pdfSha2
   const nomeExtraido = typeof sug.nome === 'string' ? sug.nome.trim() : '';
   const categoriaExtraida = typeof sug.categoria === 'string' ? sug.categoria.trim().toUpperCase() : '';
   const validadeExtraida = typeof sug.validade === 'string' ? sug.validade.trim() : '';
+  const tipoExtraido = typeof sug.tipoHabilitacao === 'string' && TIPOS_HABILITACAO.includes(sug.tipoHabilitacao.trim().toUpperCase())
+    ? sug.tipoHabilitacao.trim().toUpperCase()
+    : '';
   const confianca = Number.isFinite(ocrResultado?.confianca) ? Math.round(ocrResultado.confianca) : 0;
   const qrDetectado = ocrResultado?.qrDetectado === true;
 
   const compNome = compararNomesIdentidade(nomeExtraido, nomeCadastrado);
-  const itemNome = compNome.status === 'compativel'
-    ? { item: 'identidade', status: 'ok', titulo: 'Identidade compatível com o cadastro', detalhe: `Extraído "${nomeExtraido}" compatível com "${nomeCadastrado.trim()}".` }
-    : compNome.status === 'divergente'
-      ? { item: 'identidade', status: 'erro', titulo: 'Divergência de identidade detectada', detalhe: `Nome extraído no PDF ("${nomeExtraido}") diverge do nome cadastrado ("${nomeCadastrado.trim()}").` }
-      : { item: 'identidade', status: 'pendente', titulo: 'Nome não extraído automaticamente', detalhe: 'Não foi possível ler o nome com segurança; confira visualmente no PDF.' };
+  const identidade = {
+    compativel: { status: 'ok', titulo: 'Identidade compatível com o cadastro', detalhe: `Extraído "${nomeExtraido}" compatível com "${nomeCadastrado}".` },
+    abreviado: { status: 'pendente_humano', titulo: 'Possível nome abreviado', detalhe: 'O primeiro e o último nome coincidem. Confira os nomes intermediários e confirme manualmente que o documento pertence ao titular.' },
+    divergente: { status: 'erro', titulo: 'Divergência de identidade detectada', detalhe: `Nome extraído no PDF ("${nomeExtraido}") diverge do nome cadastrado ("${nomeCadastrado}").` },
+    cadastro_ausente: { status: 'pendente', titulo: 'Nome cadastrado indisponível', detalhe: 'Confira manualmente a identidade com os dados do cadastro.' },
+    ausente: { status: 'pendente', titulo: 'Nome não extraído automaticamente', detalhe: 'Não foi possível ler o nome com segurança. Confira visualmente no PDF.' }
+  };
+  const itemNome = { item: 'identidade', ...identidade[compNome.status] };
 
   const catRegistrada = CATEGORIAS_VALIDAS.includes(categoriaExtraida);
-  const catCompativel = CATEGORIAS_CARONA_AUTOMOVEL.includes(categoriaExtraida);
+  const catCompativel = categoriaExtraida === CATEGORIA_CARONA;
   const itemCategoria = !catRegistrada
     ? { item: 'categoria', status: 'pendente', titulo: 'Categoria não identificada pelo OCR', detalhe: 'Preencha e confira a categoria manualmente no documento.' }
     : catCompativel
-      ? { item: 'categoria', status: 'ok', titulo: `Categoria ${categoriaExtraida} compatível`, detalhe: 'Habilitação compatível com caronas em automóvel na plataforma.' }
-      : { item: 'categoria', status: 'erro', titulo: `Categoria ${categoriaExtraida} incompatível`, detalhe: 'A plataforma exige categoria compatível com automóvel (B, AB, C, AC, D, AD, E ou AE).' };
+      ? { item: 'categoria', status: 'ok', titulo: 'Categoria B identificada', detalhe: 'Confirme visualmente que o documento indica exclusivamente a categoria B.' }
+      : { item: 'categoria', status: 'erro', titulo: `Categoria ${categoriaExtraida} incompatível`, detalhe: 'A plataforma aceita exclusivamente a categoria B.' };
 
   let diasValidade = null;
   let validadeVigente = false;
@@ -136,9 +159,15 @@ export function construirPreAnalise({ ocrResultado, nomeCadastrado = '', pdfSha2
     ? { item: 'qr_vio', status: 'pendente_humano', titulo: 'QR Code detectado no PDF (autenticidade não comprovada)', detalhe: 'Conferência humana obrigatória no aplicativo oficial Vio.' }
     : { item: 'qr_vio', status: 'erro', titulo: 'QR Code não detectado', detalhe: 'Exija o PDF original da CNH Digital com QR Code legível.' };
 
-  const checklist = [itemNome, itemCategoria, itemValidade, itemQr];
-  const temInconsistencia = compNome.divergente || (catRegistrada && !catCompativel) || (diasValidade !== null && !validadeVigente) || !qrDetectado;
-  const todosAutomaticosOk = compNome.compativel && catCompativel && validadeVigente && qrDetectado && confianca >= 70;
+  const itemTipo = tipoExtraido === 'PPD'
+    ? { item: 'tipo_habilitacao', status: 'erro', titulo: 'Indício de Permissão para Dirigir (PPD / provisória)', detalhe: 'A plataforma exige CNH Definitiva vigente para atuar como motorista. Confira visualmente se é PPD.' }
+    : tipoExtraido === 'DEFINITIVA'
+      ? { item: 'tipo_habilitacao', status: 'pendente_humano', titulo: 'Indício de CNH Definitiva (exige confirmação humana)', detalhe: 'Confirme visualmente no documento e selecione CNH Definitiva na conferência.' }
+      : { item: 'tipo_habilitacao', status: 'pendente_humano', titulo: 'Tipo de habilitação (Definitiva vs PPD) exige confirmação humana', detalhe: 'Verifique visualmente no PDF se o documento é CNH Definitiva (D) ou Permissão para Dirigir (P / PPD).' };
+
+  const checklist = [itemNome, itemCategoria, itemValidade, itemTipo, itemQr];
+  const temInconsistencia = compNome.divergente || (catRegistrada && !catCompativel) || (diasValidade !== null && !validadeVigente) || tipoExtraido === 'PPD' || !qrDetectado;
+  const todosAutomaticosOk = compNome.compativel && catCompativel && validadeVigente && tipoExtraido !== 'PPD' && qrDetectado && confianca >= 70;
 
   const recomendacao = temInconsistencia
     ? 'inconsistencias_encontradas'
@@ -150,7 +179,9 @@ export function construirPreAnalise({ ocrResultado, nomeCadastrado = '', pdfSha2
     ? 'Pré-análise favorável: nome compatível com o cadastro, categoria apta e validade vigente. Confira a identidade e valide o QR Code no app Vio antes de aprovar.'
     : recomendacao === 'inconsistencias_encontradas'
       ? 'Inconsistências encontradas na pré-análise automática. Verifique os itens destacados antes de tomar qualquer decisão.'
-      : 'Revisão necessária: um ou mais campos não puderam ser extraídos com segurança pelo OCR. Preencha e confira manualmente o PDF e o QR no Vio.';
+      : compNome.status === 'abreviado'
+        ? 'Possível nome abreviado. Confira os dados e a identidade do titular e valide o QR no Vio antes de decidir.'
+        : 'Revisão necessária: um ou mais campos não puderam ser extraídos com segurança pelo OCR. Preencha e confira manualmente o PDF e o QR no Vio.';
 
   return {
     status: 'concluida',
@@ -160,7 +191,9 @@ export function construirPreAnalise({ ocrResultado, nomeCadastrado = '', pdfSha2
     confianca,
     metodo: ocrResultado?.metodo || 'pdf',
     qrDetectado,
-    sugestoes: { nome: nomeExtraido, categoria: categoriaExtraida, validade: validadeExtraida },
+    sugestoes: { nome: nomeExtraido, categoria: categoriaExtraida, validade: validadeExtraida, ...(tipoExtraido ? { tipoHabilitacao: tipoExtraido } : {}) },
+    tipoHabilitacaoExtraido: tipoExtraido || null,
+    provisoriaDetectada: tipoExtraido === 'PPD',
     nomeCadastrado: typeof nomeCadastrado === 'string' ? nomeCadastrado.trim() : '',
     identidadeStatus: compNome.status,
     divergenciaIdentidade: compNome.divergente,
@@ -173,14 +206,24 @@ export function construirPreAnalise({ ocrResultado, nomeCadastrado = '', pdfSha2
     revisaoHumanaObrigatoria: true
   };
 }
-export function identidadeDivergenteNaoResolvida(registro, nomeCadastrado = '') {
-  if (!registro) return false;
+export function situacaoIdentidadeCnh(registro, nomeCadastrado = '') {
+  if (!registro) return null;
   const pre = preAnaliseVinculada(registro) ? registro.preAnalise : null;
-  const refCadastro = nomeCadastrado || pre?.nomeCadastrado || '';
-  const compSalvo = refCadastro && registro.nome ? compararNomesIdentidade(registro.nome, refCadastro) : null;
-  if (compSalvo?.divergente && registro.divergenciaIdentidadeConfirmada !== true) return true;
-  if (pre?.divergenciaIdentidade === true && registro.divergenciaIdentidadeConfirmada !== true) return true;
-  return false;
+  const refCadastro = nomeCadastrado || registro.nomeCadastrado || pre?.nomeCadastrado;
+  const manual = conferenciaVinculada(registro) ? compararNomesIdentidade(registro.nome, refCadastro).status : null;
+  const ocr = pre?.sugestoes?.nome && refCadastro
+    ? compararNomesIdentidade(pre.sugestoes.nome, refCadastro).status
+    : pre?.identidadeStatus || (pre?.divergenciaIdentidade ? 'divergente' : null);
+  if (manual === 'divergente' || ocr === 'divergente') return 'divergente';
+  if (manual === 'abreviado' || ocr === 'abreviado') return 'abreviado';
+  return null;
+}
+export function identidadeDivergenteNaoResolvida(registro, nomeCadastrado = '') {
+  const pendencia = situacaoIdentidadeCnh(registro, nomeCadastrado);
+  if (!pendencia) return false;
+  if (!conferenciaVinculada(registro) || registro.divergenciaIdentidadeConfirmada !== true) return true;
+  const cadastroConferido = registro.nomeCadastrado || registro.preAnalise?.nomeCadastrado;
+  return Boolean(nomeCadastrado && cadastroConferido && !compararNomesIdentidade(cadastroConferido, nomeCadastrado).compativel);
 }
 export function avaliarRegistroCnh(registro, hoje = hojeSP(), nomeCadastrado = '') {
   const base = avaliarCnh(registro, hoje);

@@ -5,21 +5,45 @@ import {definirProvedorParaTeste,decidirSolicitacaoMotorista} from '../firebaseM
 import {salvarConferencia,processarVencimentos,listarCnh} from '../cnhFirebase.js';
 import {lerCnh} from '../ocr.js';
 import {readFile} from 'node:fs/promises';
-const cnh={nome:'Pessoa Ficticia',categoria:'B',validade:'2099-12-31',documentoConferido:true,qrConferidoVio:true,observacao:'Documento e QR conferidos para teste.'};
-function fake(){const docs=new Map();let eventos=0;return {docs,collection(nome){let limite=100,cursor='';const q={doc(id){return {path:nome+'/'+(id||'evento'+(++eventos)),id};},orderBy(){return q;},limit(n){limite=n;return q;},startAfter(doc){cursor=doc.id;return q;},async get(){return {docs:[...docs].filter(([p])=>p.startsWith(nome+'/')&&p.split('/')[1]>cursor).sort(([a],[b])=>a.localeCompare(b)).slice(0,limite).map(([p,v])=>({id:p.split('/')[1],data:()=>structuredClone(v)}))};}};return q;},async runTransaction(fn){const writes=[];const tx={async get(ref){return {exists:docs.has(ref.path),data:()=>structuredClone(docs.get(ref.path))};},set(ref,v){writes.push([ref.path,v]);},update(ref,v){assert.ok(docs.has(ref.path));writes.push([ref.path,{...docs.get(ref.path),...v}]);}};const result=await fn(tx);writes.forEach(([k,v])=>docs.set(k,v));return result;}};}
+import {criarFirestoreFalso as fake} from './helpers/firestoreFalso.js';
+const cnh={nome:'Pessoa Ficticia',categoria:'B',validade:'2099-12-31',tipoHabilitacao:'DEFINITIVA',documentoConferido:true,qrConferidoVio:true,observacao:'Documento e QR conferidos para teste.'};
 after(()=>definirProvedorParaTeste(null));
-test('datas: São Paulo, dia de validade inclusivo, categoria e confirmações',()=>{
+test('datas: São Paulo, dia de validade inclusivo, categoria, confirmações e tipo obrigatório',()=>{
  assert.equal(hojeSP(new Date('2026-11-19T01:00:00Z')),'2026-11-18');
  assert.equal(dataValida('2026-02-30'),false);assert.equal(dataValida('2028-02-29'),true);
  assert.equal(avaliarCnh({...cnh,validade:'2026-11-18'},'2026-11-18').apta,true);
  assert.equal(avaliarCnh({...cnh,validade:'2026-11-17'},'2026-11-18').situacao,'vencida');
  assert.equal(avaliarCnh({...cnh,validade:'2026-12-18'},'2026-11-18').situacao,'vence_em_breve');
  assert.equal(avaliarCnh({...cnh,qrConferidoVio:false}).apta,false);assert.equal(avaliarCnh({...cnh,categoria:'A'}).apta,false);
+ assert.equal(avaliarCnh({...cnh,tipoHabilitacao:undefined}).apta,false);
+ assert.equal(avaliarCnh({...cnh,tipoHabilitacao:undefined}).tipoHabilitacao,'NAO_IDENTIFICADA');
+ assert.equal(avaliarCnh({...cnh,tipoHabilitacao:'NAO_IDENTIFICADA'}).apta,false);
+});
+test('somente B confirmada permite aprovar e regularizar perfis legados individualmente',async()=>{
+ const uid='legado',perfil='usuarios/'+uid,pedido='solicitacoes_motoristas/'+uid,registro='cnh_admin/'+uid;
+ const db=fake([[perfil,{nome:cnh.nome,status:'ATIVO',papelAtivo:'PASSAGEIRO',condutorValidado:true}],[pedido,{status:'APROVADA',motoristaUid:uid}],[registro,cnh]]);
+ definirProvedorParaTeste(()=>db);
+ assert.equal((await listarCnh()).itens[0].regularizarCategoria,true);
+ for(const categoria of [undefined,'','A','AB','ACC','C','D','E','AC','AD','AE','B/E']){
+  db.docs.set(registro,{...cnh,categoria});
+  assert.equal(avaliarCnh({...cnh,categoria}).apta,false,String(categoria));
+  assert.equal((await decidirSolicitacaoMotorista(uid,'aprovar')).status,409,String(categoria));
+ }
+ db.docs.set(registro,{...cnh,documentoConferido:false});
+ assert.match((await decidirSolicitacaoMotorista(uid,'aprovar')).error,/Confirme a categoria B/);
+ assert.equal(db.docs.get(perfil).cnhCategoria,undefined);
+ db.docs.set(registro,cnh);
+ assert.equal((await decidirSolicitacaoMotorista(uid,'aprovar')).ok,true);
+ assert.equal(db.docs.get(perfil).cnhCategoria,'B');
+ assert.equal(db.docs.get(perfil).papelAtivo,'PASSAGEIRO');
+ assert.equal((await listarCnh()).itens[0].aprovacaoVigente,true);
 });
 test('OCR só sugere campos junto aos rótulos e sempre exige revisão',()=>{
  const s=sugerirCnh('NOME\nPESSOA FICTICIA\nNASCIMENTO 02/01/2000\nVALIDADE 18/11/2030\nCAT. HAB. B',90);
  assert.deepEqual(s.sugestoes,{nome:'PESSOA FICTICIA',categoria:'B',validade:'2030-11-18'});assert.equal(s.revisaoNecessaria,true);
  assert.equal(sugerirCnh('NASCIMENTO 01/01/2000').sugestoes.validade,'');
+ assert.equal(sugerirCnh('CAT. HAB. AB',94).sugestoes.categoria,'AB');
+ assert.equal(sugerirCnh('CAT. HAB. B / E',94).sugestoes.categoria,'');
  assert.equal(sugerirCnh('VALIDADE 30/02/2030').sugestoes.validade,'');
  assert.equal(sugerirCnh('').revisaoNecessaria,true);
 });
@@ -35,9 +59,24 @@ test('aprovação exige conferência privada; renovação nunca reativa por cont
  const db=fake(),uid='teste';db.docs.set('usuarios/'+uid,{status:'ATIVO',papelAtivo:'PASSAGEIRO',condutorValidado:false});db.docs.set('solicitacoes_motoristas/'+uid,{status:'PENDENTE',motoristaUid:uid});definirProvedorParaTeste(()=>db);
  assert.equal((await decidirSolicitacaoMotorista(uid,'aprovar')).status,409);
  await salvarConferencia(uid,{...cnh,qrConferidoVio:false},'admin@example.com');assert.equal((await decidirSolicitacaoMotorista(uid,'aprovar')).status,409);
+ await salvarConferencia(uid,{...cnh,tipoHabilitacao:undefined},'admin@example.com');
+ assert.equal(db.docs.get('cnh_admin/'+uid).tipoHabilitacao,'NAO_IDENTIFICADA');
+ const tentativaSemTipo=await decidirSolicitacaoMotorista(uid,'aprovar');
+ assert.equal(tentativaSemTipo.ok,false);assert.equal(tentativaSemTipo.status,409);assert.match(tentativaSemTipo.error,/não identificado|CNH Definitiva/i);
  await salvarConferencia(uid,cnh,'admin@example.com');assert.equal(db.docs.get('usuarios/'+uid).condutorValidado,false);
  assert.equal((await decidirSolicitacaoMotorista(uid,'aprovar')).ok,true);
+ assert.equal(db.docs.get('usuarios/'+uid).cnhTipoHabilitacao,'DEFINITIVA');
  await salvarConferencia(uid,{...cnh,validade:'2000-01-01'},'admin@example.com');assert.equal(db.docs.get('usuarios/'+uid).condutorValidado,false);assert.equal((await decidirSolicitacaoMotorista(uid,'aprovar')).status,409);
+ await salvarConferencia(uid,{...cnh,tipoHabilitacao:'PPD'},'admin@example.com');
+ assert.equal(db.docs.get('usuarios/'+uid).condutorValidado,false);
+ assert.equal(db.docs.get('usuarios/'+uid).papelAtivo,'PASSAGEIRO');
+ const tentativaPpd=await decidirSolicitacaoMotorista(uid,'aprovar');
+ assert.equal(tentativaPpd.ok,false);
+ assert.equal(tentativaPpd.status,409);
+ assert.match(tentativaPpd.error,/PPD|provisória/i);
+ assert.equal(db.docs.get('usuarios/'+uid).condutorValidado,false);
+ assert.equal(db.docs.get('usuarios/'+uid).papelAtivo,'PASSAGEIRO');
+ await assert.rejects(()=>salvarConferencia(uid,{...cnh,tipoHabilitacao:'INVALIDO'},'admin'),/tipo de habilitação/i);
  await salvarConferencia(uid,cnh,'admin@example.com');assert.equal(db.docs.get('usuarios/'+uid).condutorValidado,false);assert.equal((await decidirSolicitacaoMotorista(uid,'aprovar')).ok,true);
  await assert.rejects(()=>salvarConferencia(uid,{...cnh,validade:'2026-02-30'},'admin'),/inválida/);
  assert.equal((await listarCnh()).itens.length,1);

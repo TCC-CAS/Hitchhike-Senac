@@ -33,6 +33,9 @@ data class UsuarioEntity(
     val cnhRevisaoNecessaria: Boolean = false,
     val solicitacaoMotoristaStatus: String? = null,
     val motivoRecusaMotorista: String? = null,
+    /** DEFINITIVA, PPD ou nulo (não identificada). Nulo nunca é tratado como definitiva. */
+    val cnhTipoHabilitacao: String? = null,
+    val cnhCategoria: String? = null,
     val mediaAvaliacao: Double = 0.0,
     val totalViagens: Int = 0,
     val taxaAceite: Double = 0.0,
@@ -53,7 +56,9 @@ data class UsuarioEntity(
         hojeIsoSp = hojeIsoSp,
         exigirPapelMotorista = exigirPapelMotorista,
         solicitacaoStatus = solicitacaoMotoristaStatus,
-        motivoRecusa = motivoRecusaMotorista
+        motivoRecusa = motivoRecusaMotorista,
+        tipoHabilitacao = cnhTipoHabilitacao,
+        categoriaCnh = cnhCategoria
     )
 
     fun podeAtuarComoMotorista(

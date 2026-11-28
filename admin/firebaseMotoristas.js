@@ -1,7 +1,21 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { cert, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 import { FieldPath, getFirestore } from 'firebase-admin/firestore';
-import { avaliarRegistroCnh, conferenciaVinculada, fimDoDiaSP, identidadeDivergenteNaoResolvida } from './cnh.js';
+import { reembolsoPublico } from './reembolsos.js';
+import { avaliarRegistroCnh, CATEGORIA_CARONA, conferenciaVinculada, fimDoDiaSP, identidadeDivergenteNaoResolvida, normalizarTipoHabilitacao } from './cnh.js';
+
+export const POLITICA_SENHA_SERVIDOR = Object.freeze({
+  enforcementState: 'ENFORCE',
+  forceUpgradeOnSignin: false,
+  constraints: Object.freeze({
+    requireUppercase: true,
+    requireLowercase: true,
+    requireNumeric: true,
+    requireNonAlphanumeric: true,
+    minLength: 8
+  })
+});
 
 const PROJETO = 'hitchhike-9568f';
 const CAMPOS_SOLICITACAO = ['placa', 'modelo', 'cor', 'status'];
@@ -93,6 +107,29 @@ export function obterFirestore() {
   } catch {
     detalhe = 'Não foi possível iniciar o Firebase Admin SDK. O painel local continua ativo.';
     return null;
+  }
+}
+
+export async function garantirPoliticaSenhaServidor(authManager = null) {
+  try {
+    let gerenciador = authManager;
+    if (!gerenciador) {
+      if (!obterFirestore()) return { aplicada: false, motivo: 'firebase_indisponivel' };
+      const app = getApps()[0];
+      if (!app) return { aplicada: false, motivo: 'app_indisponivel' };
+      gerenciador = getAuth(app).projectConfigManager();
+    }
+    const config = await gerenciador.updateProjectConfig({
+      passwordPolicyConfig: {
+        enforcementState: POLITICA_SENHA_SERVIDOR.enforcementState,
+        forceUpgradeOnSignin: POLITICA_SENHA_SERVIDOR.forceUpgradeOnSignin,
+        constraints: { ...POLITICA_SENHA_SERVIDOR.constraints }
+      }
+    });
+    return { aplicada: true, passwordPolicyConfig: config?.passwordPolicyConfig || POLITICA_SENHA_SERVIDOR };
+  } catch {
+    console.warn('Não foi possível sincronizar a política de senha no Firebase Authentication.');
+    return { aplicada: false, motivo: 'falha_atualizacao' };
   }
 }
 
@@ -230,8 +267,12 @@ export async function listarCaronas(agoraMillis = Date.now()) {
 
 const ERROS_DECISAO = {
   cnh_documento_divergente: [409, 'A conferência registrada não corresponde ao PDF atual do motorista. Reabra a conferência e analise o documento enviado.'],
-  cnh_identidade_divergente: [409, 'Há divergência de identidade não resolvida entre o documento e o cadastro do usuário. Confira e resolva a divergência antes de aprovar.'],
-  cnh_pendente: [409, 'Confira a CNH e o QR no Vio, com categoria compatível e validade vigente, antes de aprovar.'],
+  cnh_identidade_divergente: [409, 'Há divergência de identidade ou possível abreviação sem confirmação manual. Confira a identidade do titular antes de aprovar.'],
+  cnh_provisoria: [409, 'A Permissão para Dirigir (PPD / habilitação provisória) não permite atuar como motorista na plataforma. Somente CNH definitiva, vigente e de categoria B pode ser aprovada.'],
+  cnh_tipo_nao_identificado: [409, 'O tipo de habilitação (CNH Definitiva) não foi confirmado. Abra a conferência da CNH e confirme explicitamente que se trata de CNH Definitiva antes de aprovar.'],
+  cnh_categoria_incompativel: [409, 'A plataforma aceita exclusivamente CNH de categoria B.'],
+  cnh_categoria_nao_confirmada: [409, 'Confirme a categoria B no documento durante a conferência antes de aprovar.'],
+  cnh_pendente: [409, 'Confira a CNH definitiva vigente de categoria B e o QR no Vio antes de aprovar.'],
   nao_encontrada: [404, 'Solicitação não encontrada.'],
   ja_analisada: [409, 'Esta solicitação já foi analisada.'],
   uid_divergente: [409, 'A solicitação não pertence a este usuário.'],
@@ -261,13 +302,23 @@ export async function decidirSolicitacaoMotorista(uid, decisao, motivoInformado 
       const solicitacao = solicitacaoDoc.data() || {};
       if (Object.hasOwn(solicitacao, 'motoristaUid') && solicitacao.motoristaUid !== uid) throw erroDecisao('uid_divergente');
       const usuario = usuarioDoc.exists ? usuarioDoc.data() || {} : null;
-      if (solicitacao.status !== 'PENDENTE' && !(decisao==='aprovar' && solicitacao.status==='APROVADA' && usuario?.condutorValidado===false)) throw erroDecisao('ja_analisada');
+      const regularizacao = decisao === 'aprovar' && solicitacao.status === 'APROVADA' && usuario
+        && (usuario.condutorValidado === false || usuario.cnhCategoria !== CATEGORIA_CARONA);
+      if (solicitacao.status !== 'PENDENTE' && !regularizacao) throw erroDecisao('ja_analisada');
       const conferencia = await tx.get(conferenciaRef);
       const registro = conferencia.exists ? conferencia.data() : null;
       if (decisao === 'aprovar') {
         if (!usuario || usuario.status !== 'ATIVO') throw erroDecisao('usuario_inativo');
-        if(registro&&!conferenciaVinculada(registro))throw erroDecisao('cnh_documento_divergente');if(registro&&identidadeDivergenteNaoResolvida(registro,usuario.nome||''))throw erroDecisao('cnh_identidade_divergente');if(!registro||!avaliarRegistroCnh(registro,undefined,usuario.nome||'').apta)throw erroDecisao('cnh_pendente');
-        tx.update(usuarioRef, { condutorValidado: true, papelAtivo: 'MOTORISTA', cnhValidade: registro.validade, cnhValidadeFimMs: fimDoDiaSP(registro.validade), cnhRevisaoNecessaria: false });
+        if (!registro) throw erroDecisao('cnh_pendente');
+        if (!conferenciaVinculada(registro)) throw erroDecisao('cnh_documento_divergente');
+        if (identidadeDivergenteNaoResolvida(registro, usuario.nome || '')) throw erroDecisao('cnh_identidade_divergente');
+        const tipoHab = normalizarTipoHabilitacao(registro.tipoHabilitacao);
+        if (tipoHab === 'PPD') throw erroDecisao('cnh_provisoria');
+        if (tipoHab !== 'DEFINITIVA') throw erroDecisao('cnh_tipo_nao_identificado');
+        if (!registro.categoria || registro.documentoConferido !== true) throw erroDecisao('cnh_categoria_nao_confirmada');
+        if (registro.categoria !== CATEGORIA_CARONA) throw erroDecisao('cnh_categoria_incompativel');
+        if (!avaliarRegistroCnh(registro, undefined, usuario.nome || '').apta) throw erroDecisao('cnh_pendente');
+        tx.update(usuarioRef, { condutorValidado: true, ...(regularizacao && usuario.condutorValidado === true ? {} : { papelAtivo: 'MOTORISTA' }), cnhValidade: registro.validade, cnhValidadeFimMs: fimDoDiaSP(registro.validade), cnhTipoHabilitacao: 'DEFINITIVA', cnhCategoria: registro.categoria, cnhRevisaoNecessaria: false });
         tx.update(conferenciaRef, { decisaoPdfSha256: registro.pdfSha256 ?? null, decisaoPdfVersao: registro.pdfVersao ?? null, aprovadoEm: new Date().toISOString() });
         tx.update(solicitacaoRef, { status: 'APROVADA', motivoRecusa: null });
         return { statusSolicitacao: 'APROVADA', acao: 'motorista aprovado', motivo: 'Solicitação aprovada no Firestore' };
@@ -319,23 +370,30 @@ export function montarPagamento(id, dados) {
     liquidoMotoristaCentavos: c(dados.liquidoMotoristaCentavos),
     diferencaMotoristaCentavos: c(dados.diferencaMotoristaCentavos),
     divergenciaFinanceira: dados.divergenciaFinanceira === true,
+    reembolso: reembolsoPublico(dados.reembolso, true),
     criadoEm: dataIso(dados.criadoEm)
   };
 }
 
 export async function listarPagamentos() {
-  const vazio = mensagem => ({ disponivel: false, mensagem, limitado: false, pagamentos: [] });
+  const vazio = mensagem => ({ disponivel: false, mensagem, limitado: false, pagamentos: [], reembolsos: [] });
   const db = await banco();
   if (!db) return vazio(detalhe || 'Integração com o Firebase indisponível.');
   try {
-    const consulta = await db.collection('pagamentos').orderBy(FieldPath.documentId()).limit(101).get();
+    const [consulta, devolucoes] = await Promise.all([
+      db.collection('pagamentos').orderBy(FieldPath.documentId()).limit(101).get(),
+      db.collection('pagamentos').orderBy('reembolso.agendadoEm', 'desc').limit(101).get()
+    ]);
     const docs = consulta.docs || [];
     const pagamentos = docs
       .slice(0, 100)
       .map(doc => montarPagamento(doc.id, doc.data()))
       .filter(Boolean)
       .sort((a, b) => (b.criadoEm || '').localeCompare(a.criadoEm || ''));
-    return { disponivel: true, mensagem: '', limitado: docs.length > 100, pagamentos };
+    const reembolsos = devolucoes.docs.slice(0, 100).map(doc => montarPagamento(doc.id, doc.data()))
+      .filter(p => p?.reembolso);
+    return { disponivel: true, mensagem: '', limitado: docs.length > 100, pagamentos,
+      reembolsos, reembolsosLimitados: devolucoes.docs.length > 100 };
   } catch {
     console.error('Falha ao consultar pagamentos no Firestore.');
     return vazio('Não foi possível consultar os pagamentos no Firestore. O painel local continua ativo.');

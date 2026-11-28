@@ -9,6 +9,8 @@ enum class EstadoMotorista {
     APTO,
     PERFIL_INATIVO,
     SOLICITACAO_RECUSADA,
+    CNH_PROVISORIA,
+    CNH_CATEGORIA_INCOMPATIVEL,
     NAO_VALIDADO,
     REGULARIZACAO_CNH_NECESSARIA,
     REVISAO_PENDENTE,
@@ -96,12 +98,15 @@ object ElegibilidadeMotorista {
         hojeIsoSp: String = hojeIsoSaoPaulo(),
         exigirPapelMotorista: Boolean = true,
         solicitacaoStatus: String? = null,
-        motivoRecusa: String? = null
+        motivoRecusa: String? = null,
+        tipoHabilitacao: String? = null,
+        categoriaCnh: String? = null
     ): ResultadoElegibilidadeMotorista {
         val validadeLimpa = cnhValidade?.trim()?.takeIf { it.isNotEmpty() }
         val dias = if (validadeLimpa != null) calcularDiasRestantes(validadeLimpa, hojeIsoSp) else null
         val statusSolicitacaoNorm = normalizarStatusSolicitacao(solicitacaoStatus)
         val motivoLimpo = motivoRecusa?.trim()?.takeIf { it.isNotEmpty() }
+        val tipoNorm = tipoHabilitacao?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
 
         if (!status.isNullOrBlank() && status != "ATIVO") {
             return ResultadoElegibilidadeMotorista(EstadoMotorista.PERFIL_INATIVO, validadeLimpa, dias)
@@ -115,8 +120,20 @@ object ElegibilidadeMotorista {
                 motivoRecusa = motivoLimpo
             )
         }
+        // Permissão para Dirigir (PPD / provisória) não permite atuar como motorista (mantém acesso como passageiro)
+        if (tipoNorm == "PPD") {
+            return ResultadoElegibilidadeMotorista(
+                estado = EstadoMotorista.CNH_PROVISORIA,
+                cnhValidade = validadeLimpa,
+                diasRestantes = dias,
+                motivoRecusa = motivoLimpo
+            )
+        }
         if (dias != null && dias < 0) {
             return ResultadoElegibilidadeMotorista(EstadoMotorista.CNH_VENCIDA, validadeLimpa, dias)
+        }
+        if (!categoriaCnh.isNullOrBlank() && categoriaCnh != "B") {
+            return ResultadoElegibilidadeMotorista(EstadoMotorista.CNH_CATEGORIA_INCOMPATIVEL, validadeLimpa, dias)
         }
         if (cnhRevisaoNecessaria || (statusSolicitacaoNorm == "PENDENTE" && !condutorValidado)) {
             return ResultadoElegibilidadeMotorista(EstadoMotorista.REVISAO_PENDENTE, validadeLimpa, dias)
@@ -131,6 +148,13 @@ object ElegibilidadeMotorista {
                 null
             )
         }
+        if (tipoNorm != "DEFINITIVA" || categoriaCnh != "B") {
+            return ResultadoElegibilidadeMotorista(
+                EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA,
+                validadeLimpa,
+                dias
+            )
+        }
         if (exigirPapelMotorista && papelAtivo != PapelUsuario.MOTORISTA.name) {
             return ResultadoElegibilidadeMotorista(EstadoMotorista.PAPEL_PASSAGEIRO, validadeLimpa, dias)
         }
@@ -138,7 +162,7 @@ object ElegibilidadeMotorista {
     }
 
     fun mensagemBloqueio(estado: EstadoMotorista, motivoRecusa: String? = null): String = when (estado) {
-        EstadoMotorista.APTO -> "Condutor habilitado e com CNH vigente."
+        EstadoMotorista.APTO -> "Condutor habilitado com CNH definitiva vigente de categoria B."
         EstadoMotorista.PERFIL_INATIVO -> "Seu cadastro não está ativo para atuar como motorista."
         EstadoMotorista.SOLICITACAO_RECUSADA -> {
             val motivo = motivoRecusa?.trim()?.takeIf { it.isNotEmpty() }
@@ -148,9 +172,13 @@ object ElegibilidadeMotorista {
                 "Sua solicitação de motorista foi recusada pela administração. Verifique os dados do veículo e envie um novo PDF original da CNH Digital para nova análise."
             }
         }
-        EstadoMotorista.NAO_VALIDADO -> "Para atuar como motorista, envie o PDF da CNH e aguarde a aprovação."
+        EstadoMotorista.CNH_PROVISORIA ->
+            "A Permissão para Dirigir (PPD / provisória) permite continuar usando o app como passageiro. Para oferecer caronas, é preciso ter CNH definitiva vigente de categoria B."
+        EstadoMotorista.CNH_CATEGORIA_INCOMPATIVEL ->
+            "O Hitchhike aceita exclusivamente CNH de categoria B para motoristas. Você pode continuar usando o app como passageiro."
+        EstadoMotorista.NAO_VALIDADO -> "Para atuar como motorista, envie o PDF da CNH definitiva vigente de categoria B e aguarde a aprovação."
         EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA ->
-            "Sua aprovação é anterior à conferência digital de CNH. Envie o PDF original da CNH para regularizar seu acesso de motorista."
+            "A administração precisa confirmar sua CNH definitiva vigente de categoria B. Se precisar atualizar o documento, envie o novo PDF. Você pode continuar usando o app como passageiro."
         EstadoMotorista.REVISAO_PENDENTE ->
             "Sua CNH está aguardando conferência ou revisão administrativa."
         EstadoMotorista.CNH_VENCIDA ->

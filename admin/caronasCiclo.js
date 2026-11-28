@@ -1,14 +1,13 @@
 // Regras puras do ciclo de vida das caronas, reputação e privacidade (sem acesso a banco ou rede).
 // Tudo que decide estado, elegibilidade, liberação de avaliações e nomes exibidos fica aqui para ser testado isoladamente.
-import { fimDoDiaSP } from './cnh.js';
+import { CATEGORIA_CARONA, fimDoDiaSP } from './cnh.js';
 
 export const MINUTO = 60_000;
 export const HORA = 60 * MINUTO;
 export const DIA = 24 * HORA;
 
 export const JANELA_INICIO_ANTES_MS = 30 * MINUTO; // início permitido a partir de 30 min antes da saída
-export const EXPIRA_APOS_SAIDA_MS = 6 * HORA; // sem início até 6 h após a saída → EXPIRADA
-export const EXPIRA_EM_ANDAMENTO_MS = 24 * HORA; // sem conclusão até 24 h após o início → EXPIRADA
+export const EXPIRA_APOS_SAIDA_MS = 15 * MINUTO;
 export const JANELA_CONFIRMACAO_MS = 14 * DIA; // prazo do passageiro para confirmar participação/conclusão
 export const LIBERACAO_AVALIACAO_MS = 48 * HORA; // revelação automática 48 h após a conclusão confirmada
 export const PRAZO_AVALIAR_MS = 14 * DIA; // prazo para avaliar após a conclusão confirmada
@@ -20,7 +19,7 @@ export const STATUS_FINAIS = Object.freeze(['CONCLUIDA', 'CANCELADA', 'EXPIRADA'
 const TRANSICOES = {
   ABERTA: ['LOTADA', 'EM_ANDAMENTO', 'CANCELADA', 'EXPIRADA'],
   LOTADA: ['EM_ANDAMENTO', 'CANCELADA', 'EXPIRADA'],
-  EM_ANDAMENTO: ['CONCLUIDA', 'EXPIRADA'],
+  EM_ANDAMENTO: ['CONCLUIDA'],
   CONCLUIDA: [],
   CANCELADA: [],
   EXPIRADA: []
@@ -58,13 +57,9 @@ export function iso(valor) {
  */
 export function statusExibicao({ status, saidaMs, vagasDisponiveis, iniciadaEmMs = null }, agoraMs) {
   if (status === 'CANCELADA' || status === 'CONCLUIDA' || status === 'EXPIRADA') return status;
-  if (status === 'EM_ANDAMENTO') {
-    if (iniciadaEmMs !== null && agoraMs > iniciadaEmMs + EXPIRA_EM_ANDAMENTO_MS) return 'EXPIRADA';
-    return 'EM_ANDAMENTO';
-  }
-  if (status === 'ABERTA' || status === 'LOTADA' || status === 'ENCERRADA') {
+  if (status === 'EM_ANDAMENTO' || iniciadaEmMs !== null) return 'EM_ANDAMENTO';
+  if (status === 'ABERTA' || status === 'LOTADA') {
     if (typeof saidaMs !== 'number') return 'EXPIRADA';
-    if (agoraMs > saidaMs + EXPIRA_APOS_SAIDA_MS) return 'EXPIRADA';
     if (agoraMs >= saidaMs) return 'AGUARDANDO_INICIO';
     const vagas = typeof vagasDisponiveis === 'number' ? vagasDisponiveis : 0;
     return status === 'LOTADA' || vagas <= 0 ? 'LOTADA' : 'ABERTA';
@@ -86,6 +81,7 @@ export function motoristaApto(usuario, agoraMs) {
   if (!usuario || usuario.status !== 'ATIVO') return false;
   if (usuario.condutorValidado !== true) return false;
   if (usuario.cnhRevisaoNecessaria === true) return false;
+  if (usuario.cnhTipoHabilitacao !== 'DEFINITIVA' || usuario.cnhCategoria !== CATEGORIA_CARONA) return false;
   let fim = typeof usuario.cnhValidadeFimMs === 'number' && Number.isFinite(usuario.cnhValidadeFimMs) ? usuario.cnhValidadeFimMs : null;
   if (fim === null && typeof usuario.cnhValidade === 'string' && usuario.cnhValidade) {
     try { fim = fimDoDiaSP(usuario.cnhValidade); } catch { fim = null; }
@@ -144,26 +140,41 @@ export function abreviarNome(nomeCompleto) {
   return `${primeiro} ${inicial.toLocaleUpperCase('pt-BR')}.`;
 }
 
-/** Bloqueio financeiro do cancelamento a partir dos pagamentos da carona. */
-export function bloqueioFinanceiro(pagamentos) {
-  const lista = pagamentos || [];
-  if (lista.some(p => p?.status === 'APROVADO')) {
-    return { codigo: 'PAGAMENTO_APROVADO', mensagem: 'Há pagamento aprovado nesta carona. O cancelamento fica bloqueado até a regularização (estornos ainda não estão disponíveis).' };
-  }
-  if (lista.some(p => p?.status === 'EM_PROCESSAMENTO' || p?.status === 'DIVERGENTE')) {
-    return { codigo: 'PAGAMENTO_EM_ANDAMENTO', mensagem: 'Há pagamento em processamento ou em conferência nesta carona. Aguarde a conclusão para cancelar.' };
-  }
-  if (lista.some(p => p?.status === 'PENDENTE')) {
-    return { codigo: 'CHECKOUT_ABERTO', mensagem: 'Há um checkout de pagamento ainda aberto nesta carona. Cancelar agora poderia deixar um pagamento sem corrida.' };
-  }
-  return null;
-}
-
 /** Uma carona aceita pagamento apenas enquanto o estado efetivo permite. */
 export function caronaAceitaPagamento(carona, agoraMs) {
-  const status = carona?.status;
-  if (status === 'CANCELADA' || status === 'CONCLUIDA' || status === 'EXPIRADA') return false;
-  if (millis(carona?.dataHoraSaida) === null && (status === 'ABERTA' || status === 'LOTADA')) return true;
-  const estado = exibicaoDeCarona(carona, agoraMs);
-  return estado === 'ABERTA' || estado === 'LOTADA' || estado === 'AGUARDANDO_INICIO' || estado === 'EM_ANDAMENTO';
+  const saida = millis(carona?.dataHoraSaida);
+  return (carona?.status === 'ABERTA' || carona?.status === 'LOTADA')
+    && !carona.encerrandoCheckouts && millis(carona.iniciadaEm) === null && saida !== null && agoraMs < saida;
+}
+
+export function caronaPrazoDeInicioEncerrado(carona, agoraMs) {
+  const saida = millis(carona?.dataHoraSaida);
+  return saida === null || agoraMs > saida + EXPIRA_APOS_SAIDA_MS;
+}
+
+export function preferenciaSemCobranca(p) {
+  return Boolean(p?.mpPreferenceId && !p.mpPaymentId && !p.checkoutEmCriacao && !p.checkoutIncerto
+    && ['PREFERENCIA_CRIADA', 'PREFERENCIA_EXPIRADA', 'PENDENTE'].includes(p.status));
+}
+
+export function statusPagamentoExibicao(p, agoraMs) {
+  if (!preferenciaSemCobranca(p)) {
+    return p.status === 'EM_PROCESSAMENTO' && p.mpStatus === 'pending' ? 'PENDENTE' : p.status;
+  }
+  const fim = millis(p.checkoutVenceEm);
+  return p.checkoutEncerradoEm || p.status === 'PREFERENCIA_EXPIRADA' || (fim !== null && fim <= agoraMs)
+    ? 'PREFERENCIA_EXPIRADA' : 'PREFERENCIA_CRIADA';
+}
+
+/** Um resultado final permite nova cobrança somente após o encerramento da preferência anterior. */
+export function bloqueiaNovoCheckout(p) {
+  if (preferenciaSemCobranca(p) && p.checkoutEncerradoEm && p.checkoutReemissaoConfirmadaEm) return false;
+  return !['RECUSADO', 'CANCELADO'].includes(p?.status)
+    || Boolean(p.mpPreferenceId && !p.checkoutEncerradoEm);
+}
+
+export function pagamentoQueBloqueiaCheckout(pagamentos) {
+  const bloqueios = pagamentos.filter(bloqueiaNovoCheckout);
+  return bloqueios.find(p => p.status === 'APROVADO') || bloqueios.find(p => p.status === 'DIVERGENTE')
+    || bloqueios.find(p => !preferenciaSemCobranca(p)) || bloqueios[0];
 }

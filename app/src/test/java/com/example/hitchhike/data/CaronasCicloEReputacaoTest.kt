@@ -8,6 +8,45 @@ import org.junit.Test
 
 class CaronasCicloEReputacaoTest {
 
+    @Test
+    fun `parser conserva ações privadas e exibe só avaliações com nota válida`() {
+        val dados = CaronasParser.situacao(mapOf(
+            "alvosDenuncia" to listOf(mapOf("uid" to "p1", "nome" to "Passageiro")),
+            "reservasFinanceiras" to listOf(
+                mapOf("uid" to "p1", "nome" to "Passageiro", "status" to "RECUSADO", "podeRemover" to true)
+            )
+        ))
+        assertEquals(listOf(AlvoDenuncia("p1", "Passageiro")), dados.alvosDenuncia)
+        for (status in listOf("ABERTA", "LOTADA", "AGUARDANDO_INICIO", "EM_ANDAMENTO", "CANCELADA", "EXPIRADA")) {
+            assertFalse(dados.copy(statusExibicao = status).podeDenunciar)
+        }
+        assertTrue(dados.copy(statusExibicao = "CONCLUIDA").podeDenunciar)
+        assertFalse(dados.copy(statusExibicao = "CONCLUIDA", alvosDenuncia = emptyList()).podeDenunciar)
+        assertEquals(listOf(ReservaFinanceira("p1", "Passageiro", "RECUSADO", null, true)), dados.reservasFinanceiras)
+        assertEquals(
+            listOf(AvaliacaoPublicada(5, "Boa viagem"), AvaliacaoPublicada(4, "")),
+            CaronasParser.avaliacoesPublicadas(mapOf("avaliacoes" to listOf(
+                mapOf("nota" to 5, "comentario" to "Boa viagem"), mapOf("nota" to 4), mapOf("nota" to 0)
+            )))
+        )
+    }
+
+    @Test
+    fun `checkout pode ser retomado ou verificado e cobranca pendente impede nova tentativa`() {
+        fun situacao(status: String, prazo: Long = 60_000L, carona: String = "ABERTA") = CaronasParser.situacao(mapOf(
+            "statusExibicao" to carona, "podePagar" to true, "prazoPartidaRestanteMs" to prazo,
+            "minhaSolicitacao" to mapOf("status" to "ACEITA"), "pagamento" to mapOf("id" to "pag1", "status" to status)
+        ))
+
+        assertEquals(AcaoCheckout.RETOMAR, situacao("PREFERENCIA_CRIADA").acaoCheckout())
+        assertEquals(AcaoCheckout.VERIFICAR_NOVA_TENTATIVA, situacao("PREFERENCIA_EXPIRADA").acaoCheckout())
+        for (status in listOf("PENDENTE", "EM_PROCESSAMENTO", "APROVADO", "DIVERGENTE")) {
+            assertNull(situacao(status).acaoCheckout())
+        }
+        assertNull(situacao("PREFERENCIA_CRIADA", prazo = 0).acaoCheckout())
+        assertNull(situacao("PREFERENCIA_CRIADA", carona = "CANCELADA").acaoCheckout())
+    }
+
     private val agora = 1_764_100_000_000L
     private val hora = 3_600_000L
 
@@ -36,24 +75,24 @@ class CaronasCicloEReputacaoTest {
             "LOTADA",
             CaronaStatusExibicao.calcular("ABERTA", agora + 2 * hora, 0, agora)
         )
-        // Horário de saída chegou (mas dentro das 6h) sem iniciar -> AGUARDANDO_INICIO (nunca CONCLUIDA)
+        // A carona sem início aguarda a decisão de expiração do servidor.
         assertEquals(
             "AGUARDANDO_INICIO",
             CaronaStatusExibicao.calcular("ABERTA", agora - 2 * hora, 2, agora)
         )
-        // Mais de 6h após a saída sem iniciar -> EXPIRADA
+        // A expiração persistida é mantida, independentemente do relógio local.
         assertEquals(
             "EXPIRADA",
-            CaronaStatusExibicao.calcular("ABERTA", agora - 7 * hora, 2, agora)
+            CaronaStatusExibicao.calcular("EXPIRADA", agora - 7 * hora, 2, agora)
         )
         // EM_ANDAMENTO dentro de 24h -> EM_ANDAMENTO
         assertEquals(
             "EM_ANDAMENTO",
             CaronaStatusExibicao.calcular("EM_ANDAMENTO", agora - 3 * hora, 1, agora, iniciadaEmMillis = agora - 2 * hora)
         )
-        // EM_ANDAMENTO há mais de 24h sem conclusão -> EXPIRADA
+        // Uma viagem iniciada não expira pelo relógio local.
         assertEquals(
-            "EXPIRADA",
+            "EM_ANDAMENTO",
             CaronaStatusExibicao.calcular("EM_ANDAMENTO", agora - 26 * hora, 1, agora, iniciadaEmMillis = agora - 25 * hora)
         )
         // CONCLUIDA e CANCELADA preservadas
@@ -193,6 +232,26 @@ class CaronasCicloEReputacaoTest {
         )
         assertTrue(situacaoAceito.acoes.confirmarParticipacao)
         assertEquals("ABC1D23", situacaoAceito.veiculo?.placa)
+    }
+
+    @Test
+    fun `situacao traduz os quatro estados de reembolso e exibe apenas valores confirmados`() {
+        for (estado in EstadoReembolso.entries) {
+            val devolvido = if (estado == EstadoReembolso.REEMBOLSADO) 3750 else 0
+            val situacao = CaronasParser.situacao(mapOf(
+                "caronaId" to "carona-expirada",
+                "statusExibicao" to "EXPIRADA",
+                "motivoEncerramento" to "Horário encerrado",
+                "pagamento" to mapOf("id" to "pag1", "status" to "APROVADO", "reembolso" to mapOf(
+                    "status" to estado.name, "valorPrevistoCentavos" to 3750, "valorDevolvidoCentavos" to devolvido
+                ))
+            ))
+            assertEquals("EXPIRADA", situacao.statusExibicao)
+            assertEquals("Horário encerrado", situacao.motivoEncerramento)
+            assertEquals(false, situacao.podePagar)
+            assertEquals(ReembolsoPagamento(estado, 3750, devolvido.toLong()), situacao.pagamento?.reembolso)
+        }
+        assertNull(CaronasParser.reembolso("INDEFINIDO", 3750, 3750))
     }
 
     @Test

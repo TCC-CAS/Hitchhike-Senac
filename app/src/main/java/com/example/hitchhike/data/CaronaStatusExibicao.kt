@@ -4,17 +4,14 @@ package com.example.hitchhike.data
  * Espelha `statusExibicao` do contrato (docs/CARONAS_API.md) para listas:
  *
  * - CANCELADA, CONCLUIDA: iguais.
- * - EM_ANDAMENTO: se agora > iniciadaEm + 24 h → EXPIRADA; senão EM_ANDAMENTO.
- * - ABERTA/LOTADA: se agora > saída + 6 h → EXPIRADA; senão se agora >= saída → AGUARDANDO_INICIO;
+ * - EM_ANDAMENTO: mantém o estado até a conclusão.
+ * - ABERTA/LOTADA: se agora >= saída → AGUARDANDO_INICIO;
  *   senão LOTADA (status LOTADA ou vagas <= 0) ou ABERTA.
- * - Registros antigos nunca viram CONCLUIDA automaticamente.
+ * - A expiração vem do servidor, após a tolerância e a verificação financeira.
  *
  * ENCERRADA/FINALIZADA são valores legados do Room e são devolvidos como ENCERRADA.
  */
 object CaronaStatusExibicao {
-
-    const val SEIS_HORAS_MS = 6L * 60 * 60 * 1000
-    const val VINTE_QUATRO_HORAS_MS = 24L * 60 * 60 * 1000
 
     fun calcular(
         statusArmazenado: String,
@@ -28,17 +25,9 @@ object CaronaStatusExibicao {
             StatusCarona.CONCLUIDA.name -> StatusCarona.CONCLUIDA.name
             StatusCarona.EXPIRADA.name -> StatusCarona.EXPIRADA.name
             StatusCarona.ENCERRADA.name, StatusCarona.FINALIZADA.name -> StatusCarona.ENCERRADA.name
-            StatusCarona.EM_ANDAMENTO.name -> {
-                // Sem iniciadaEm (registro incompleto) usa-se a saída como referência.
-                val inicio = iniciadaEmMillis ?: dataHoraSaidaMillis
-                if (agoraMillis > inicio + VINTE_QUATRO_HORAS_MS) {
-                    StatusCarona.EXPIRADA.name
-                } else {
-                    StatusCarona.EM_ANDAMENTO.name
-                }
-            }
+            StatusCarona.EM_ANDAMENTO.name -> StatusCarona.EM_ANDAMENTO.name
             else -> when {
-                agoraMillis > dataHoraSaidaMillis + SEIS_HORAS_MS -> StatusCarona.EXPIRADA.name
+                iniciadaEmMillis != null -> StatusCarona.EM_ANDAMENTO.name
                 agoraMillis >= dataHoraSaidaMillis -> StatusCarona.AGUARDANDO_INICIO.name
                 vagasDisponiveis <= 0 || statusArmazenado == StatusCarona.LOTADA.name ->
                     StatusCarona.LOTADA.name

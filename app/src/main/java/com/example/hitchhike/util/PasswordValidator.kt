@@ -68,4 +68,30 @@ object PasswordValidator {
             else -> null
         }
     }
+
+    /**
+     * Extrai o parâmetro `oobCode` de um link completo de redefinição do Firebase Authentication
+     * (ex.: https://.../auth/action?mode=resetPassword&oobCode=ABC...) ou aceita o próprio código
+     * caso o estudante tenha colado apenas o valor de `oobCode`.
+     */
+    fun extrairOobCode(entrada: String): String? {
+        val texto = entrada.trim()
+        if (texto.isEmpty()) return null
+        val matchParam = Regex("[?&]oobCode=([^&#\\s]+)").find(texto)
+        if (matchParam != null) {
+            val decodificado = try {
+                java.net.URLDecoder.decode(matchParam.groupValues[1], "UTF-8").trim()
+            } catch (_: Exception) {
+                matchParam.groupValues[1].trim()
+            }
+            return decodificado.takeIf { it.length in 16..512 && !it.any(Char::isWhitespace) }
+        }
+        if (texto.startsWith("http://", ignoreCase = true) ||
+            texto.startsWith("https://", ignoreCase = true) ||
+            texto.contains("://")
+        ) {
+            return null
+        }
+        return texto.takeIf { it.length in 16..512 && it.matches(Regex("^[A-Za-z0-9_-]+$")) }
+    }
 }

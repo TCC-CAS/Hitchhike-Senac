@@ -190,7 +190,9 @@ class VerificacaoMotoristaActivity : AppCompatActivity() {
             papelAtivo = status.papelAtivo,
             solicitacaoStatus = status.solicitacaoStatus,
             motivoRecusa = status.motivoRecusa,
-            atualizarSolicitacao = true
+            atualizarSolicitacao = true,
+            tipoHabilitacao = status.tipoHabilitacao,
+            categoriaCnh = status.categoriaCnh
         )
     }
 
@@ -221,12 +223,16 @@ class VerificacaoMotoristaActivity : AppCompatActivity() {
                     "Sua CNH venceu em ${formatarDataBr(elegibilidade.cnhValidade)}. Envie o PDF atualizado da CNH renovada para análise."
                 binding.btnSalvar.text = getString(R.string.action_enviar_novo_pdf_cnh)
             }
-            EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA -> {
+            EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA, EstadoMotorista.CNH_CATEGORIA_INCOMPATIVEL -> {
                 binding.tvEstadoSolicitacaoTitulo.setTextColor(ContextCompat.getColor(this, R.color.hh_warning))
                 binding.tvEstadoSolicitacaoDetalhe.setTextColor(ContextCompat.getColor(this, R.color.hh_text_secondary))
-                binding.tvEstadoSolicitacaoTitulo.text = "Situação: REVISÃO NECESSÁRIA (regularização de CNH)"
+                binding.tvEstadoSolicitacaoTitulo.text = if (elegibilidade.estado == EstadoMotorista.CNH_CATEGORIA_INCOMPATIVEL) {
+                    getString(R.string.cnh_categoria_incompativel_titulo)
+                } else {
+                    "Situação: REVISÃO NECESSÁRIA (regularização de CNH)"
+                }
                 binding.tvEstadoSolicitacaoDetalhe.text =
-                    ElegibilidadeMotorista.mensagemBloqueio(EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA)
+                    ElegibilidadeMotorista.mensagemBloqueio(elegibilidade.estado)
                 binding.btnSalvar.text = getString(R.string.action_enviar_novo_pdf_cnh)
             }
             EstadoMotorista.REVISAO_PENDENTE -> {
@@ -257,7 +263,9 @@ class VerificacaoMotoristaActivity : AppCompatActivity() {
             cnhRevisaoNecessaria = status.revisaoNecessaria,
             exigirPapelMotorista = false,
             solicitacaoStatus = status.solicitacaoStatus,
-            motivoRecusa = status.motivoRecusa
+            motivoRecusa = status.motivoRecusa,
+            tipoHabilitacao = status.tipoHabilitacao,
+            categoriaCnh = status.categoriaCnh
         )
 
         val infoDoc = if (status.documentoRecebido && status.arquivoPresente) {
@@ -283,6 +291,15 @@ class VerificacaoMotoristaActivity : AppCompatActivity() {
                 binding.btnSalvar.text = getString(R.string.action_enviar_novo_pdf_cnh)
             }
 
+            elegibilidade.estado == EstadoMotorista.CNH_PROVISORIA || status.tipoHabilitacao == "PPD" -> {
+                binding.tvEstadoSolicitacaoTitulo.setTextColor(ContextCompat.getColor(this, R.color.hh_error))
+                binding.tvEstadoSolicitacaoDetalhe.setTextColor(ContextCompat.getColor(this, R.color.hh_error))
+                binding.tvEstadoSolicitacaoTitulo.text = "Situação: HABILITAÇÃO PROVISÓRIA (PPD)"
+                binding.tvEstadoSolicitacaoDetalhe.text =
+                    ElegibilidadeMotorista.mensagemBloqueio(EstadoMotorista.CNH_PROVISORIA)
+                binding.btnSalvar.text = getString(R.string.action_enviar_novo_pdf_cnh)
+            }
+
             status.conferenciaSituacao == "vencida" || elegibilidade.estado == EstadoMotorista.CNH_VENCIDA -> {
                 binding.tvEstadoSolicitacaoTitulo.setTextColor(ContextCompat.getColor(this, R.color.hh_error))
                 binding.tvEstadoSolicitacaoDetalhe.setTextColor(ContextCompat.getColor(this, R.color.hh_error))
@@ -292,12 +309,16 @@ class VerificacaoMotoristaActivity : AppCompatActivity() {
                 binding.btnSalvar.text = getString(R.string.action_enviar_novo_pdf_cnh)
             }
 
-            elegibilidade.estado == EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA -> {
+            elegibilidade.estado in setOf(EstadoMotorista.REGULARIZACAO_CNH_NECESSARIA, EstadoMotorista.CNH_CATEGORIA_INCOMPATIVEL) -> {
                 binding.tvEstadoSolicitacaoTitulo.setTextColor(ContextCompat.getColor(this, R.color.hh_warning))
                 binding.tvEstadoSolicitacaoDetalhe.setTextColor(ContextCompat.getColor(this, R.color.hh_text_secondary))
-                binding.tvEstadoSolicitacaoTitulo.text = "Situação: REVISÃO NECESSÁRIA (cadastro antigo sem CNH)"
+                binding.tvEstadoSolicitacaoTitulo.text = if (elegibilidade.estado == EstadoMotorista.CNH_CATEGORIA_INCOMPATIVEL) {
+                    getString(R.string.cnh_categoria_incompativel_titulo)
+                } else {
+                    "Situação: REGULARIZAÇÃO DE CNH NECESSÁRIA"
+                }
                 binding.tvEstadoSolicitacaoDetalhe.text =
-                    "Sua solicitação consta como aprovada anteriormente, mas ainda não possui conferência de CNH registrada. Envie o PDF original da CNH Digital para regularizar seu acesso."
+                    ElegibilidadeMotorista.mensagemBloqueio(elegibilidade.estado)
                 binding.btnSalvar.text = getString(R.string.action_enviar_novo_pdf_cnh)
             }
 
@@ -363,7 +384,8 @@ class VerificacaoMotoristaActivity : AppCompatActivity() {
                     papelAtivo = usuario.papelAtivo,
                     solicitacaoStatus = pedido.status,
                     motivoRecusa = pedido.motivoRecusa,
-                    atualizarSolicitacao = true
+                    atualizarSolicitacao = true,
+                    categoriaCnh = usuario.cnhCategoria
                 )
                 val atualizado = repository.buscar(usuario.id)
                 if (atualizado != null) {
@@ -526,9 +548,13 @@ class VerificacaoMotoristaActivity : AppCompatActivity() {
                     finish()
                 },
                 onFailure = { erro ->
+                    val mensagem = erro.message ?: "Não foi possível enviar o PDF da CNH."
+                    binding.tvCnhStatus.visibility = View.VISIBLE
+                    binding.tvCnhStatus.setTextColor(ContextCompat.getColor(this@VerificacaoMotoristaActivity, R.color.hh_error))
+                    binding.tvCnhStatus.text = "Falha no envio: $mensagem"
                     Toast.makeText(
                         this@VerificacaoMotoristaActivity,
-                        erro.message ?: "Não foi possível enviar o PDF da CNH.",
+                        mensagem,
                         Toast.LENGTH_LONG
                     ).show()
                 }

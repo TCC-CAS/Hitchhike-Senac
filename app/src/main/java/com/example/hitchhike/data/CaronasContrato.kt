@@ -43,6 +43,28 @@ data class MinhaSolicitacaoSituacao(
     val conclusaoConfirmadaEm: String?
 )
 
+enum class EstadoReembolso {
+    REEMBOLSO_PENDENTE, REEMBOLSO_EM_PROCESSAMENTO, REEMBOLSADO, REEMBOLSO_FALHOU
+}
+
+data class ReembolsoPagamento(
+    val status: EstadoReembolso,
+    val valorPrevistoCentavos: Long?,
+    val valorDevolvidoCentavos: Long
+)
+
+data class PagamentoDaCarona(
+    val id: String,
+    val status: String,
+    val reembolso: ReembolsoPagamento? = null,
+    val modoCheckout: ModoCheckout? = null
+)
+
+enum class AcaoCheckout { PAGAR, RETOMAR, VERIFICAR_NOVA_TENTATIVA }
+data class AlvoDenuncia(val uid: String, val nome: String)
+data class ReservaFinanceira(val uid: String, val nome: String, val status: String, val reembolso: ReembolsoPagamento?, val podeRemover: Boolean)
+data class AvaliacaoPublicada(val nota: Int, val comentario: String)
+
 data class Situacao(
     val caronaId: String,
     val statusExibicao: String,
@@ -53,8 +75,28 @@ data class Situacao(
     val veiculo: Veiculo?,
     val motorista: Reputacao?,
     val iniciadaEm: String?,
-    val concluidaEm: String?
+    val concluidaEm: String?,
+    val pagamento: PagamentoDaCarona? = null,
+    val podePagar: Boolean = false,
+    val podeSolicitar: Boolean = false,
+    val prazoPartidaRestanteMs: Long = 0,
+    val motivoEncerramento: String? = null,
+    val alvosDenuncia: List<AlvoDenuncia> = emptyList(),
+    val reservasFinanceiras: List<ReservaFinanceira> = emptyList()
 ) {
+    val podeDenunciar: Boolean get() = statusExibicao == "CONCLUIDA" && alvosDenuncia.isNotEmpty()
+
+    fun acaoCheckout(): AcaoCheckout? {
+        if (!podePagar || prazoPartidaRestanteMs <= 0 || minhaSolicitacao?.status != "ACEITA"
+            || CaronaStatusExibicao.estadoFinal(statusExibicao)) return null
+        return when (pagamento?.status) {
+            "PREFERENCIA_CRIADA" -> AcaoCheckout.RETOMAR
+            "PREFERENCIA_EXPIRADA" -> AcaoCheckout.VERIFICAR_NOVA_TENTATIVA
+            null, "RECUSADO", "CANCELADO" -> AcaoCheckout.PAGAR
+            else -> null
+        }
+    }
+
     companion object {
         const val PAPEL_MOTORISTA = "MOTORISTA"
         const val PAPEL_PASSAGEIRO = "PASSAGEIRO"
@@ -105,6 +147,18 @@ object CaronasParser {
     private fun decimal(valor: Any?): Double? = (valor as? Number)?.toDouble()
 
     private fun booleano(valor: Any?): Boolean = valor as? Boolean ?: false
+
+    fun reembolso(status: String?, previsto: Number?, devolvido: Number?): ReembolsoPagamento? {
+        val estado = EstadoReembolso.entries.firstOrNull { it.name == status } ?: return null
+        return ReembolsoPagamento(estado, previsto?.toLong(), devolvido?.toLong() ?: 0)
+    }
+
+    fun avaliacoesPublicadas(bruto: Map<String, Any?>): List<AvaliacaoPublicada> =
+        lista(bruto["avaliacoes"]).mapNotNull {
+            val item = mapa(it) ?: return@mapNotNull null
+            val nota = inteiro(item["nota"])
+            if (nota in 1..5) AvaliacaoPublicada(nota, texto(item["comentario"]).orEmpty()) else null
+        }
 
     fun acoes(bruto: Any?): AcoesPermitidas {
         val m = mapa(bruto) ?: return AcoesPermitidas()
@@ -177,7 +231,31 @@ object CaronasParser {
             veiculo = veiculo,
             motorista = reputacao(bruto["motorista"]),
             iniciadaEm = texto(bruto["iniciadaEm"]),
-            concluidaEm = texto(bruto["concluidaEm"])
+            concluidaEm = texto(bruto["concluidaEm"]),
+            pagamento = mapa(bruto["pagamento"])?.let { pagamento ->
+                val r = mapa(pagamento["reembolso"])
+                texto(pagamento["id"])?.let {
+                    PagamentoDaCarona(it, texto(pagamento["status"]).orEmpty(), reembolso(
+                        texto(r?.get("status")), r?.get("valorPrevistoCentavos") as? Number, r?.get("valorDevolvidoCentavos") as? Number
+                    ), ModoCheckout.ler(texto(pagamento["modoCheckout"])))
+                }
+            },
+            podePagar = booleano(bruto["podePagar"]),
+            podeSolicitar = booleano(bruto["podeSolicitar"]),
+            prazoPartidaRestanteMs = (bruto["prazoPartidaRestanteMs"] as? Number)?.toLong() ?: 0,
+            motivoEncerramento = texto(bruto["motivoEncerramento"]),
+            alvosDenuncia = lista(bruto["alvosDenuncia"]).mapNotNull {
+                val item = mapa(it) ?: return@mapNotNull null
+                texto(item["uid"])?.let { uid -> AlvoDenuncia(uid, texto(item["nome"]).orEmpty()) }
+            },
+            reservasFinanceiras = lista(bruto["reservasFinanceiras"]).mapNotNull {
+                val item = mapa(it) ?: return@mapNotNull null
+                val uid = texto(item["uid"]) ?: return@mapNotNull null
+                val r = mapa(item["reembolso"])
+                ReservaFinanceira(uid, texto(item["nome"]).orEmpty(), texto(item["status"]).orEmpty(),
+                    reembolso(texto(r?.get("status")), r?.get("valorPrevistoCentavos") as? Number,
+                        r?.get("valorDevolvidoCentavos") as? Number), booleano(item["podeRemover"]))
+            }
         )
     }
 

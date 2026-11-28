@@ -20,14 +20,14 @@
 
     <com.google.android.material.textfield.TextInputLayout
         android:id="@+id/tilParada"
-        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense"
+        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.Dense.ExposedDropdownMenu"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_marginStart="10dp"
         android:layout_weight="1"
         android:hint="@string/oferecer_hint_parada">
 
-        <com.google.android.material.textfield.TextInputEditText
+        <com.example.hitchhike.ui.CampoLocalSugerido
             android:id="@+id/etParada"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

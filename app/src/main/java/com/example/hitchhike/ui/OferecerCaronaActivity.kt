@@ -13,7 +13,7 @@ import android.os.Bundle
 import android.os.Looper
 import android.util.Log
 import android.view.LayoutInflater
-import android.widget.ArrayAdapter
+import android.view.View
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,6 +25,7 @@ import com.example.hitchhike.R
 import com.example.hitchhike.data.CaronaRepository
 import com.example.hitchhike.data.SessionManager
 import com.example.hitchhike.data.UsuarioRepository
+import com.example.hitchhike.data.VinculoMercadoPago
 import com.example.hitchhike.databinding.ActivityOferecerCaronaBinding
 import com.example.hitchhike.util.DateTimeFormat
 import com.google.android.material.button.MaterialButton
@@ -32,8 +33,10 @@ import com.google.android.material.textfield.TextInputLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.text.NumberFormat
@@ -60,6 +63,7 @@ class OferecerCaronaActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "Hitchhike_GPS"
+        private const val ESTADO_RETORNO_MP = "aguardando_retorno_mp"
     }
 
     private val locationPermissionLauncher = registerForActivityResult(
@@ -88,32 +92,68 @@ class OferecerCaronaActivity : AppCompatActivity() {
     }
 
     private val pagamentoRepository = com.example.hitchhike.data.PagamentoRepository()
+    private var consultaVinculoMp: Job? = null
+    private var aguardandoRetornoMp = false
 
     override fun onResume() {
         super.onResume()
         atualizarVinculoMp()
     }
 
-    /** Mostra o bloco do Mercado Pago somente quando o backend responde; senão a tela fica como antes. */
+    override fun onPause() {
+        consultaVinculoMp?.cancel()
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(ESTADO_RETORNO_MP, aguardandoRetornoMp)
+        super.onSaveInstanceState(outState)
+    }
+
     private fun atualizarVinculoMp() {
-        lifecycleScope.launch {
-            pagamentoRepository.consultarVinculoMp().fold(
-                onSuccess = { vinculo ->
-                    val aviso = if (vinculo.splitAtivo) "" else getString(R.string.mp_split_desativado)
-                    binding.tvMpStatus.text = getString(
-                        if (vinculo.vinculado) R.string.mp_vinculo_ok else R.string.mp_vinculo_pendente
-                    ) + aviso
-                    binding.tvMpStatus.visibility = android.view.View.VISIBLE
-                    binding.btnVincularMp.visibility =
-                        if (vinculo.vinculado) android.view.View.GONE else android.view.View.VISIBLE
-                    binding.btnVincularMp.setOnClickListener { iniciarVinculoMp() }
-                },
-                onFailure = {
-                    binding.tvMpStatus.visibility = android.view.View.GONE
-                    binding.btnVincularMp.visibility = android.view.View.GONE
-                }
-            )
+        consultaVinculoMp?.cancel()
+        val retornouDoNavegador = aguardandoRetornoMp
+        consultaVinculoMp = lifecycleScope.launch {
+            if (!retornouDoNavegador) {
+                val vinculo = pagamentoRepository.consultarVinculoMp().getOrNull()
+                ensureActive()
+                exibirVinculoMp(vinculo)
+                return@launch
+            }
+
+            binding.tvMpStatus.setText(R.string.mp_vinculo_verificando)
+            binding.tvMpStatus.visibility = View.VISIBLE
+            binding.btnVincularMp.visibility = View.GONE
+            var ultimo: VinculoMercadoPago? = null
+            withTimeoutOrNull(35_000L) {
+                do {
+                    val vinculo = pagamentoRepository.consultarVinculoMp().getOrNull()
+                    ensureActive()
+                    if (vinculo != null) ultimo = vinculo
+                    if (vinculo?.vinculado == true || vinculo?.autorizacaoEmAndamento == false) break
+                    delay(2_000L)
+                } while (true)
+            }
+            ensureActive()
+            aguardandoRetornoMp = false
+            exibirVinculoMp(ultimo, mostrarFalha = true)
         }
+    }
+
+    private fun exibirVinculoMp(vinculo: VinculoMercadoPago?, mostrarFalha: Boolean = false) {
+        if (vinculo == null) {
+            binding.tvMpStatus.setText(R.string.mp_vinculo_indisponivel)
+            binding.tvMpStatus.visibility = if (mostrarFalha) View.VISIBLE else View.GONE
+            binding.btnVincularMp.visibility = View.GONE
+            return
+        }
+        val aviso = if (vinculo.splitAtivo) "" else getString(R.string.mp_split_desativado)
+        binding.tvMpStatus.text = getString(
+            if (vinculo.vinculado) R.string.mp_vinculo_ok else R.string.mp_vinculo_pendente
+        ) + aviso
+        binding.tvMpStatus.visibility = View.VISIBLE
+        binding.btnVincularMp.visibility = if (vinculo.vinculado) View.GONE else View.VISIBLE
+        binding.btnVincularMp.setOnClickListener { iniciarVinculoMp() }
     }
 
     private fun iniciarVinculoMp() {
@@ -123,9 +163,11 @@ class OferecerCaronaActivity : AppCompatActivity() {
                 onSuccess = { url ->
                     binding.btnVincularMp.isEnabled = true
                     try {
+                        aguardandoRetornoMp = true
                         androidx.browser.customtabs.CustomTabsIntent.Builder().build()
                             .launchUrl(this@OferecerCaronaActivity, android.net.Uri.parse(url))
                     } catch (e: Exception) {
+                        aguardandoRetornoMp = false
                         Toast.makeText(
                             this@OferecerCaronaActivity,
                             "Nenhum navegador disponível para abrir a autorização.",
@@ -147,6 +189,7 @@ class OferecerCaronaActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        aguardandoRetornoMp = savedInstanceState?.getBoolean(ESTADO_RETORNO_MP) ?: false
         enableEdgeToEdge()
         binding = ActivityOferecerCaronaBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -155,14 +198,6 @@ class OferecerCaronaActivity : AppCompatActivity() {
         session = SessionManager(this)
         usuarioRepository = UsuarioRepository(this)
         caronaRepository = CaronaRepository(this)
-
-        val origens = resources.getStringArray(R.array.origens_campus)
-        binding.etOrigem.setAdapter(ArrayAdapter(this, android.R.layout.simple_list_item_1, origens))
-        binding.etOrigem.threshold = 1
-
-        val destinosSugeridos = listOf(getString(R.string.destino_padrao)) + origens
-        binding.etDestino.setAdapter(ArrayAdapter(this, android.R.layout.simple_list_item_1, destinosSugeridos))
-        binding.etDestino.threshold = 1
 
         atualizarDataHora()
         atualizarResumoValor()

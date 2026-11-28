@@ -8,9 +8,10 @@ import { salvarConferencia, listarCnh, iniciarControleCnh } from './cnhFirebase.
 import { tratarPagamentos } from './pagamentos.js';
 import { tratarCnhMotorista } from './cnhMotoristaApi.js';
 import { tratarCaronas, servicoCaronas } from './caronasApi.js';
+import { criarServicoDenuncias } from './denuncias.js';
 import { servicoDocumentos } from './cnhDocumentos.js';
 import { avisarConfiguracaoCnh } from './cnhStorage.js';
-import { listarSolicitacoesMotoristas, decidirSolicitacaoMotorista, listarUsuarios, listarCaronas, listarPagamentos, auditoriaDeTeste } from './firebaseMotoristas.js';
+import { listarSolicitacoesMotoristas, decidirSolicitacaoMotorista, listarUsuarios, listarCaronas, listarPagamentos, garantirPoliticaSenhaServidor, auditoriaDeTeste, banco as bancoFirebase } from './firebaseMotoristas.js';
 const prod=process.env.NODE_ENV==='production';
 const publicDir=fileURLToPath(new URL('./public/',import.meta.url));
 const attempts=new Map();
@@ -35,7 +36,7 @@ export const server=http.createServer(async(req,res)=>{
   if(path.startsWith('/api/motoristas/')&&await tratarCnhMotorista(req,res,url))return;
   /* Ciclo de vida das caronas, avaliações às cegas e reputação (app Android): Firebase ID Token tratado no módulo. */
   if((path.startsWith('/api/caronas/')||path==='/api/avaliacoes'||path.startsWith('/api/reputacao/'))&&await tratarCaronas(req,res,url))return;
- if(req.method==='GET'&&!path.startsWith('/api/')){const files={'/':'index.html','/styles.css':'styles.css','/app.js':'app.js','/visaoResumo.js':'visaoResumo.js','/cnhUi.js':'cnhUi.js'};if(!files[path])fail('Página não encontrada',404);const type=path.endsWith('.css')?'text/css':path.endsWith('.js')?'text/javascript':'text/html';res.writeHead(200,{'Content-Type':type+'; charset=utf-8'});res.end(await readFile(publicDir+files[path]));return;}
+ if(req.method==='GET'&&!path.startsWith('/api/')){const files={'/':'index.html','/styles.css':'styles.css','/app.js':'app.js','/visaoResumo.js':'visaoResumo.js','/cnhUi.js':'cnhUi.js','/cnhIdentidade.js':'cnhIdentidade.js'};if(!files[path])fail('Página não encontrada',404);const type=path.endsWith('.css')?'text/css':path.endsWith('.js')?'text/javascript':'text/html';res.writeHead(200,{'Content-Type':type+'; charset=utf-8'});res.end(await readFile(publicDir+files[path]));return;}
  if(!['GET','POST'].includes(req.method))fail('Método não permitido',405);
  if(req.method==='POST'){
   if(req.headers['sec-fetch-site']==='cross-site')fail('Origem não permitida',403);
@@ -50,6 +51,17 @@ export const server=http.createServer(async(req,res)=>{
   attempts.delete(key);db.prepare('DELETE FROM sessions WHERE expires<?').run(now);const token=randomBytes(32).toString('hex');db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(digest(token),admin.id,now+28800000);res.setHeader('Set-Cookie',cookie(token));json(res,200,{email:admin.email});return;
  }
  const admin=session(req);if(!admin)fail('Entre com sua conta de administrador.',401);
+ const denunciaMatch=path.match(/^\/api\/denuncias-admin(?:\/([a-f0-9]{64}))?$/);
+ if(denunciaMatch){
+  const firestore=await bancoFirebase();
+  if(!firestore)fail('Integração com o Firebase indisponível.',503);
+  const denuncias=criarServicoDenuncias({banco:()=>firestore});
+  const id=denunciaMatch[1];
+  if(!id&&req.method==='GET'){json(res,200,await denuncias.listar(Object.fromEntries(url.searchParams)));return;}
+  if(id&&req.method==='GET'){json(res,200,await denuncias.detalhe(id));return;}
+  if(id&&req.method==='POST'){json(res,200,await denuncias.analisar(id,await body(req),admin.email));return;}
+  fail('Método não permitido.',405);
+ }
  if(path==='/api/cnh/ocr'&&req.method==='POST'){const b=await body(req,7100000);json(res,200,await lerCnh(b.imagem));return;}
  if(path==='/api/cnh'&&req.method==='GET'){json(res,200,await listarCnh());return;}
  const cnhMatch=path.match(/^\/api\/cnh\/([A-Za-z0-9_-]{1,128})$/);
@@ -68,7 +80,17 @@ export const server=http.createServer(async(req,res)=>{
  if(path==='/api/solicitacoes-motoristas'&&req.method==='GET'){json(res,200,await listarSolicitacoesMotoristas());return;}
  if(path==='/api/usuarios'&&req.method==='GET'){json(res,200,await listarUsuarios());return;}
  if(path==='/api/caronas'&&req.method==='GET'){json(res,200,await listarCaronas());return;}
- if(path==='/api/pagamentos-admin'&&req.method==='GET'){json(res,200,await listarPagamentos());return;}
+ if(path==='/api/pagamentos-admin'&&req.method==='GET'){json(res,200,{...await listarPagamentos(),reembolsosHabilitados:tratarPagamentos.reembolsosHabilitados()});return;}
+ const reembolsoMatch=path.match(/^\/api\/pagamentos-admin\/([A-Za-z0-9_-]{1,128})\/reembolso\/tentar$/);
+ if(reembolsoMatch&&req.method==='POST'){
+  if(!tratarPagamentos.reembolsosHabilitados())fail('A execução de reembolsos de teste está desativada.',409);
+  const id=reembolsoMatch[1];
+  audit(admin.email,'nova tentativa de reembolso solicitada',id,'Conferência de segurança no Mercado Pago');
+  const resultado=await tratarPagamentos.tentarReembolso(id,admin.email);
+  if(!resultado)fail('Este reembolso ainda não permite nova tentativa.',409);
+  audit(admin.email,'reembolso de teste consultado',id,resultado.ultimoResultado);
+  json(res,200,{reembolso:resultado});return;
+ }
  const decisaoMatch=path.match(/^\/api\/solicitacoes-motoristas\/([A-Za-z0-9_-]{1,128})\/decisao$/);
  if(decisaoMatch&&req.method==='POST'){const b=await body(req);if(b.decisao!=='aprovar'&&b.decisao!=='recusar')fail('Decisão inválida.');const motivo=typeof b.motivo==='string'?b.motivo.trim().slice(0,500):'';const resultado=await decidirSolicitacaoMotorista(decisaoMatch[1],b.decisao,motivo);if(!resultado.ok){json(res,resultado.status,{error:resultado.error,decisaoAplicada:false,auditoria:false});return;}try{(auditoriaDeTeste()||audit)(admin.email,resultado.acao,resultado.uid,resultado.motivo);}catch{json(res,500,{error:'A decisão foi aplicada no Firestore, mas não foi registrada no histórico.',decisaoAplicada:true,auditoria:false,status:resultado.statusSolicitacao});return;}json(res,200,{ok:true,decisaoAplicada:true,auditoria:true,status:resultado.statusSolicitacao});return;}
  if(path==='/api/data'&&req.method==='GET'){json(res,200,{admin:{email:admin.email},demo:db.prepare("SELECT value FROM settings WHERE key='demo'").get()?.value==='true',people:db.prepare('SELECT * FROM people ORDER BY id DESC').all(),trips:tripFilter(url),reports:db.prepare('SELECT r.*,p.name target_name,p.role target_role FROM reports r JOIN people p ON p.id=r.target_id ORDER BY r.id DESC').all(),audit:db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT 200').all()});return;}
@@ -81,4 +103,21 @@ export const server=http.createServer(async(req,res)=>{
  fail('Rota não encontrada',404);
  }catch(e){if(!e.status)console.error('Falha no servidor:',e.message);json(res,e.status||500,{error:e.status?e.message:'Erro interno. Tente novamente.'});}
 });
-if(process.argv[1]===fileURLToPath(import.meta.url)){avisarConfiguracaoCnh();iniciarControleCnh();const varrer=()=>servicoCaronas().varrerExpiradas().catch(()=>console.error('Falha ao varrer caronas expiradas.'));setTimeout(varrer,5000).unref();setInterval(varrer,600000).unref();server.listen(Number(process.env.PORT||3000),'127.0.0.1',()=>console.log(`Hitchhike: http://localhost:${process.env.PORT||3000}`));}
+if(process.argv[1]===fileURLToPath(import.meta.url)){
+ avisarConfiguracaoCnh();void garantirPoliticaSenhaServidor();iniciarControleCnh();
+ let varreduraEmCurso=false;
+ const varrer=async()=>{
+  if(varreduraEmCurso)return;
+  varreduraEmCurso=true;
+  try{
+   await servicoCaronas().varrerExpiradas().catch(()=>console.error('Falha ao varrer caronas expiradas.'));
+   await Promise.all([
+    tratarPagamentos.varrerCheckouts().catch(()=>console.error('Falha ao verificar a vigência dos checkouts.')),
+    tratarPagamentos.varrerReembolsos((id,status)=>audit('sistema','situação do reembolso de teste',id,status))
+     .catch(()=>console.error('Falha ao verificar reembolsos.'))
+   ]);
+  }finally{varreduraEmCurso=false;}
+ };
+ setTimeout(varrer,5000).unref();setInterval(varrer,60000).unref();
+ server.listen(Number(process.env.PORT||3000),'127.0.0.1',()=>console.log(`Hitchhike: http://localhost:${process.env.PORT||3000}`));
+}

@@ -1,6 +1,6 @@
 import { FieldPath } from 'firebase-admin/firestore';
 import { banco } from './firebaseMotoristas.js';
-import { avaliarCnh, avaliarRegistroCnh, compararNomesIdentidade, conferenciaVinculada, fimDoDiaSP, preAnaliseVinculada, validarConferencia } from './cnh.js';
+import { avaliarCnh, avaliarRegistroCnh, CATEGORIA_CARONA, conferenciaVinculada, fimDoDiaSP, normalizarTipoHabilitacao, preAnaliseVinculada, situacaoIdentidadeCnh, validarConferencia } from './cnh.js';
 import { normalizarStatusSolicitacao, servicoDocumentos } from './cnhDocumentos.js';
 const erro=(msg,status=400)=>Object.assign(Error(msg),{status});
 export async function salvarConferencia(uid,b,admin){
@@ -23,23 +23,54 @@ export async function salvarConferencia(uid,b,admin){
    if(preAnaliseVinculada(registroAtual))vinculo.preAnalise=registroAtual.preAnalise;
   }
   const nomeCadastrado=typeof usuarioDados.nome==='string'?usuarioDados.nome.trim():'';
-  const compSalvo=nomeCadastrado?compararNomesIdentidade(dados.nome,nomeCadastrado):null;
-  const divergenciaPreAnalise=vinculo.preAnalise?.divergenciaIdentidade===true;
-  if((compSalvo?.divergente||divergenciaPreAnalise)&&dados.documentoConferido===true&&dados.divergenciaIdentidadeConfirmada!==true){
-   throw erro('Divergência de identidade entre o documento e o nome cadastrado. Para confirmar o documento, marque a verificação manual de resolução de identidade ou salve sem marcar para manter em revisão.',409);
-  }
   const novoRegistro={...dados,...vinculo,nomeCadastrado,conferidoPor:admin,conferidoEm:new Date().toISOString(),bloqueioAplicado:false};
+  const identidade=situacaoIdentidadeCnh(novoRegistro,nomeCadastrado);
+  if(identidade&&dados.documentoConferido&&!dados.divergenciaIdentidadeConfirmada){
+   const alerta=identidade==='abreviado'?'Possível nome abreviado.':'Divergência de identidade entre o documento e o nome cadastrado.';
+   throw erro(`${alerta} Confirme manualmente a identidade do titular ou salve sem confirmar o documento para manter a revisão pendente.`,409);
+  }
   const avaliacao=avaliarRegistroCnh(novoRegistro,undefined,nomeCadastrado);
   tx.set(ref,novoRegistro);
-  tx.update(usuario,{condutorValidado:false,...(usuarioDados.papelAtivo==='MOTORISTA'?{papelAtivo:'PASSAGEIRO'}:{}),cnhValidade:dados.validade,cnhValidadeFimMs:fimDoDiaSP(dados.validade),cnhRevisaoNecessaria:!avaliacao.apta});
-  tx.set(db.collection('cnh_eventos').doc(),{uid,acao:'conferencia registrada',administrador:admin,criadoEm:new Date().toISOString()});
+  tx.update(usuario,{condutorValidado:false,...(usuarioDados.papelAtivo==='MOTORISTA'?{papelAtivo:'PASSAGEIRO'}:{}),cnhValidade:dados.validade,cnhValidadeFimMs:fimDoDiaSP(dados.validade),cnhTipoHabilitacao:dados.tipoHabilitacao,cnhCategoria:dados.documentoConferido?dados.categoria:null,cnhRevisaoNecessaria:!avaliacao.apta});
+  const anterior=registroAtual.observacao;
+  tx.set(db.collection('cnh_eventos').doc(),{
+   uid,acao:'conferencia registrada',administrador:admin,criadoEm:novoRegistro.conferidoEm,
+   parecer:dados.observacao,pdfVersao:novoRegistro.pdfVersao??null,identidadeConfirmada:dados.divergenciaIdentidadeConfirmada,
+   ...(anterior&&anterior!==dados.observacao?{parecerAnterior:{texto:anterior,administrador:registroAtual.conferidoPor??null,criadoEm:registroAtual.conferidoEm??null,pdfVersao:registroAtual.pdfVersao??null}}:{})
+  });
   return {ok:true,...avaliacao};
  });
 }
 export async function listarCnh(){
  const db=await banco();if(!db)return {disponivel:false,itens:[],limitado:false};
  const docs=(await db.collection('cnh_admin').orderBy(FieldPath.documentId()).limit(101).get()).docs;
- return {disponivel:true,limitado:docs.length>100,itens:docs.slice(0,100).map(d=>{const c=d.data();const preAnalise=preAnaliseVinculada(c)?c.preAnalise:null;return {uid:d.id,nome:c.nome,categoria:c.categoria,validade:c.validade,documentoConferido:c.documentoConferido===true,qrConferidoVio:c.qrConferidoVio===true,divergenciaIdentidadeConfirmada:c.divergenciaIdentidadeConfirmada===true,...avaliarRegistroCnh(c,undefined,c.nomeCadastrado||preAnalise?.nomeCadastrado||''),documentoRecebido:Boolean(c.documento),arquivoPresente:c.documento?.arquivoPresente===true,documentoRecebidoEm:c.documento?.recebidoEm||null,pdfSha256:c.documento?.sha256||null,pdfVersao:c.documento?.versao??null,conferenciaDesatualizada:Boolean(c.documento)&&!conferenciaVinculada(c),preAnalise};})};
+ const exibidos=docs.slice(0,100);
+ const perfis=exibidos.length?await db.getAll(...exibidos.map(d=>db.collection('usuarios').doc(d.id))):[];
+ const usuarios=new Map(perfis.map(p=>[p.id,p.data()]));
+ const itens=exibidos.map(d=>{
+  const c=d.data(),usuario=usuarios.get(d.id);
+  const preAnalise=preAnaliseVinculada(c)?c.preAnalise:null;
+  const nomeCadastrado=usuario?.nome||c.nomeCadastrado||preAnalise?.nomeCadastrado||'';
+  const avaliacao=avaliarRegistroCnh(c,undefined,nomeCadastrado);
+  const aprovacaoVinculada=Boolean(c.aprovadoEm)&&conferenciaVinculada(c)
+    && (!c.documento||(c.decisaoPdfSha256===c.documento.sha256&&c.decisaoPdfVersao===c.documento.versao));
+  const aprovacaoVigente=avaliacao.apta&&aprovacaoVinculada&&usuario?.status==='ATIVO'&&usuario.condutorValidado===true
+    &&usuario.cnhTipoHabilitacao==='DEFINITIVA'&&usuario.cnhCategoria===CATEGORIA_CARONA&&usuario.cnhRevisaoNecessaria!==true;
+  return {
+   uid:d.id,nome:c.nome,nomeCadastrado,categoria:c.categoria,validade:c.validade,
+   tipoHabilitacao:normalizarTipoHabilitacao(c.tipoHabilitacao),documentoConferido:c.documentoConferido===true,
+   qrConferidoVio:c.qrConferidoVio===true,
+   identidadeStatus:situacaoIdentidadeCnh(c,nomeCadastrado),
+   divergenciaIdentidadeConfirmada:conferenciaVinculada(c)&&c.divergenciaIdentidadeConfirmada===true&&!avaliacao.divergenciaIdentidade,
+   observacao:conferenciaVinculada(c)?c.observacao:null,
+   ...avaliacao,aprovacaoVigente,
+   regularizarCategoria:avaliacao.apta&&usuario?.condutorValidado===true&&usuario.cnhCategoria!==CATEGORIA_CARONA,
+   documentoRecebido:Boolean(c.documento),arquivoPresente:c.documento?.arquivoPresente===true,
+   documentoRecebidoEm:c.documento?.recebidoEm||null,pdfSha256:c.documento?.sha256||null,pdfVersao:c.documento?.versao??null,
+   conferenciaDesatualizada:Boolean(c.documento)&&!conferenciaVinculada(c),preAnalise
+  };
+ });
+ return {disponivel:true,limitado:docs.length>100,itens};
 }
 // Percorre todas as páginas. Cada documento é relido na transação para não bloquear uma renovação concorrente.
 export async function processarVencimentos(){
