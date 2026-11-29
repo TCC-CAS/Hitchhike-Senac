@@ -177,7 +177,7 @@ test('preferência: cria registro sem cobrança, ignora valores do app e não va
     assert.equal(enviado.corpo.items[0].unit_price, 25);
     assert.equal(enviado.corpo.items[0].currency_id, 'BRL');
     assert.equal(enviado.corpo.external_reference, corpo.pagamentoId);
-    assert.equal(enviado.corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook');
+    assert.equal(enviado.corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook?source_news=webhooks');
     const gravado = store.docs.get(`pagamentos/${corpo.pagamentoId}`);
     assert.equal(gravado.status, 'PREFERENCIA_CRIADA');
     assert.equal(gravado.passageiroUid, 'pass1');
@@ -690,6 +690,37 @@ test('webhook: divergências, tentativas antigas e eventos ignorados não aprova
   try {
     assert.equal((await postarWebhook(base, '9', assinar({ dataId: '9' }))).status, 503);
   } finally { await encerrar(semSegredo.servidor); }
+});
+
+test('webhook: aceita assinatura do segredo de produção, ignora IPN legado sem processar e recusa webhook sem assinatura', async () => {
+  const ctx = montar({
+    firestore: criarFirestore(cenarioPagamento()),
+    config: { webhookSecret: 'segredo-teste-1,segredo-producao-2' },
+    respostasMp: [{ status: 200, dados: pagamentoMp({ id: 777 }) }]
+  });
+  const base = await iniciar(ctx.servidor);
+  try {
+    // IPN legado (?topic=merchant_order&id=...) sem x-signature é ignorado com 200 sem consultar MP nem alterar estado.
+    const ipn = await fetch(`${base}/api/pagamentos/webhook?topic=merchant_order&id=999`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resource: 'https://api.mercadolibre.com/merchant_orders/999', topic: 'merchant_order' })
+    });
+    assert.equal(ipn.status, 200);
+    assert.equal((await ipn.json()).ignorado, 'ipn_legado_sem_assinatura');
+    assert.equal(ctx.chamadasMp.length, 0);
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'PENDENTE');
+
+    // Webhook de pagamento sem assinatura ou com segredo inválido continua sendo recusado com 401.
+    assert.equal((await postarWebhook(base, '777', {})).status, 401);
+    assert.equal((await postarWebhook(base, '777', assinar({ segredo: 'segredo-errado', dataId: '777' }))).status, 401);
+    assert.equal(ctx.chamadasMp.length, 0);
+
+    // Webhook assinado com o segundo segredo (produção) é aceito e concilia o pagamento normalmente.
+    const prod = await postarWebhook(base, '777', assinar({ segredo: 'segredo-producao-2', dataId: '777' }));
+    assert.equal(prod.status, 200);
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'APROVADO');
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').mpPaymentId, '777');
+  } finally { await encerrar(ctx.servidor); }
 });
 
 test('status: só participantes consultam e a aprovação vem da API do Mercado Pago', async () => {

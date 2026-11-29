@@ -131,7 +131,7 @@ export function criarTratadorPagamentos(deps = {}) {
   const d = {
     config: () => ({
       accessToken: process.env.MERCADOPAGO_ACCESS_TOKEN || '',
-      webhookSecret: process.env.MERCADOPAGO_WEBHOOK_SECRET || '',
+      webhookSecret: [process.env.MERCADOPAGO_WEBHOOK_SECRET, process.env.MERCADOPAGO_WEBHOOK_SECRET_PRODUCAO].filter(Boolean).join(','),
       baseUrl: basePublicaPagamentos(process.env.PUBLIC_BASE_URL, process.env.MERCADOPAGO_REDIRECT_URI),
       urlCheckout: process.env.MERCADOPAGO_CHECKOUT_URL === 'sandbox_init_point' ? 'sandbox_init_point' : 'init_point',
       meioDemonstracao: process.env.MERCADOPAGO_DEMO_PAYMENT_METHOD || '',
@@ -771,7 +771,7 @@ export function criarTratadorPagamentos(deps = {}) {
     if (demonstracao) corpoPreferencia.payment_methods = meiosDoSplit(demonstracao.metodo);
     if (/^https:\/\/[^\s/]+/.test(config.baseUrl)) {
       // No split o pid indica qual conta de motorista consultar; a aprovação continua dependendo da assinatura e da API.
-      corpoPreferencia.notification_url = `${config.baseUrl}/api/pagamentos/webhook${split ? `?pid=${pagamentoId}` : ''}`;
+      corpoPreferencia.notification_url = `${config.baseUrl}/api/pagamentos/webhook?source_news=webhooks${split ? `&pid=${pagamentoId}` : ''}`;
       const retorno = `${config.baseUrl}/api/pagamentos/retorno`;
       corpoPreferencia.back_urls = { success: retorno, pending: retorno, failure: retorno };
       corpoPreferencia.auto_return = 'approved';
@@ -961,17 +961,32 @@ export function criarTratadorPagamentos(deps = {}) {
     const config = configuracao({ exigirSegredo: true });
     const corpo = await lerJson(req);
     const dataId = String(url.searchParams.get('data.id') ?? corpo?.data?.id ?? '');
-    const valida = assinaturaWebhookValida({
-      segredo: config.webhookSecret,
-      xSignature: req.headers['x-signature'],
+    const tipo = url.searchParams.get('type') ?? url.searchParams.get('topic') ?? corpo?.type ?? corpo?.topic;
+    const cabecalhoAssinatura = req.headers['x-signature'];
+    // IPN legado (?topic=...&id=...) nunca traz x-signature e não pode ser autenticado: é confirmado sem processar nada.
+    // A confirmação do pagamento continua dependendo de Webhook assinado e da consulta autenticada à API.
+    if (!cabecalhoAssinatura && url.searchParams.has('topic') && !url.searchParams.has('type') && !url.searchParams.has('data.id') && !corpo?.type && !corpo?.data?.id) {
+      json(res, 200, { ok: true, ignorado: 'ipn_legado_sem_assinatura' });
+      return;
+    }
+    const segredos = [...new Set(String(config.webhookSecret || '').split(',').map(s => s.trim()).filter(Boolean))];
+    const valida = segredos.some(segredo => assinaturaWebhookValida({
+      segredo,
+      xSignature: cabecalhoAssinatura,
       xRequestId: req.headers['x-request-id'],
       dataId
-    });
+    }));
     if (!valida) {
-      console.warn('Webhook de pagamento rejeitado: assinatura inválida.');
+      // Diagnóstico sem segredos nem identificadores: indica qual elemento da assinatura falta ou diverge.
+      console.warn('Webhook de pagamento rejeitado: assinatura inválida.', {
+        assinatura: typeof cabecalhoAssinatura === 'string',
+        requestId: typeof req.headers['x-request-id'] === 'string',
+        dataIdNaUrl: url.searchParams.has('data.id'),
+        tipo: typeof tipo === 'string' ? tipo.slice(0, 30) : null,
+        segredosConfigurados: segredos.length
+      });
       falhar(401, 'Assinatura inválida.');
     }
-    const tipo = url.searchParams.get('type') ?? url.searchParams.get('topic') ?? corpo?.type ?? corpo?.topic;
     if (tipo !== 'payment' || !ID_MP.test(dataId)) {
       json(res, 200, { ok: true, ignorado: 'evento_nao_tratado' });
       return;

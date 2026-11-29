@@ -466,7 +466,7 @@ test('preferência com split: token do motorista, marketplace_fee e Pix', async 
     assert.equal(chamada.corpo.payment_methods.default_payment_method_id, 'pix');
     assert.ok(chamada.corpo.payment_methods.excluded_payment_types.some(t => t.id === 'credit_card'));
     assert.ok(!chamada.corpo.payment_methods.excluded_payment_types.some(t => ['bank_transfer', 'account_money'].includes(t.id)));
-    assert.equal(chamada.corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook?pid=auto1');
+    assert.equal(chamada.corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook?source_news=webhooks&pid=auto1');
     const doc = ctx.store.docs.get('pagamentos/auto1');
     assert.equal(doc.split, true);
     assert.equal(doc.mpCollectorId, '555');
@@ -830,7 +830,7 @@ test('preferência: split desligado mantém o fluxo atual com o token da platafo
     assert.equal(ctx.chamadas[0].headers.Authorization, 'Bearer TEST-TOKEN-PLATAFORMA');
     assert.equal(ctx.chamadas[0].corpo.marketplace_fee, undefined);
     assert.equal(ctx.chamadas[0].corpo.payment_methods, undefined);
-    assert.equal(ctx.chamadas[0].corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook');
+    assert.equal(ctx.chamadas[0].corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook?source_news=webhooks');
     assert.equal(ctx.store.docs.get('pagamentos/auto1').split, false);
   } finally { await encerrar(ctx.servidor); }
 });
