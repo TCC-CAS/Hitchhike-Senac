@@ -7,6 +7,25 @@ const CONCLUIDO = 'REEMBOLSADO';
 const FALHOU = 'REEMBOLSO_FALHOU';
 const MINUTO = 60_000;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
+const CODIGO_PROVEDOR = /^[A-Za-z0-9._:-]{1,64}$/;
+
+function codigoProvedorSeguro(valor) {
+  if (typeof valor === 'number' && Number.isSafeInteger(valor)) return String(valor);
+  if (typeof valor !== 'string') return null;
+  const limpo = valor.trim();
+  return CODIGO_PROVEDOR.test(limpo) ? limpo : null;
+}
+
+/** Extrai apenas status HTTP, código de erro e códigos de causa sanitizados da recusa do provedor. */
+export function resumirRecusaProvedor(resposta) {
+  const provedorHttpStatus = Number.isSafeInteger(resposta?.status) ? resposta.status : null;
+  const provedorErroCodigo = codigoProvedorSeguro(resposta?.dados?.error)
+    ?? codigoProvedorSeguro(resposta?.dados?.code);
+  const provedorCausasCodigos = Array.isArray(resposta?.dados?.cause)
+    ? [...new Set(resposta.dados.cause.map(c => codigoProvedorSeguro(c?.code)).filter(Boolean))].slice(0, 5)
+    : [];
+  return { provedorHttpStatus, provedorErroCodigo, provedorCausasCodigos };
+}
 
 export function reservaRemovida(pagamento, carona, pedido) {
   return Boolean(carona && pedido?.status === 'CANCELADA' && pedido.statusAnterior === 'ACEITA'
@@ -169,7 +188,12 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     const resultado = conferir(depois, idConfere ? refundId : null);
     if (resultado) return resultado;
     if (resposta.status >= 400 && resposta.status < 500 && ![408, 409, 429].includes(resposta.status)) {
-      return falha('RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO', true, { valorDevolvidoCentavos: depois?.total ?? antes.total });
+      const detalheProvedor = resumirRecusaProvedor(resposta);
+      console.warn('[Reembolso] Recusa do provedor:', { pagamentoId: id, ...detalheProvedor });
+      return falha('RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO', true, {
+        valorDevolvidoCentavos: depois?.total ?? antes.total,
+        detalheProvedor
+      });
     }
     return operacao(PROCESSANDO, 'AGUARDANDO_CONFIRMACAO_DO_PROVEDOR', 2 * MINUTO, {
       operacaoId: idConfere ? refundId : null, valorDevolvidoCentavos: depois?.total ?? antes.total
@@ -235,17 +259,21 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
         });
       }
       const { status, ultimoResultado, espera, dados } = resultado;
+      const { detalheProvedor, ...dadosReembolso } = dados;
       const atual = agora();
       const alertaTecnico = status === PROCESSANDO && p.reembolso.tentativas >= 10;
       const reembolso = {
-        ...p.reembolso, ...dados, status, ultimoResultado, reservadoAte: null, lease: null,
-        intervencao: dados.intervencao === true || alertaTecnico, podeTentar: dados.podeTentar === true
+        ...p.reembolso, ...dadosReembolso, status, ultimoResultado, reservadoAte: null, lease: null,
+        intervencao: dadosReembolso.intervencao === true || alertaTecnico, podeTentar: dadosReembolso.podeTentar === true
       };
       const intervalo = espera && alertaTecnico ? Math.max(espera, 15 * MINUTO) : espera;
       const proxima = modo === 'consulta' && !espera && status !== CONCLUIDO && status !== FALHOU
         ? p.reembolsoProximaEm : intervalo ? new Date(atual.getTime() + intervalo) : null;
       tx.update(ref, { reembolso, reembolsoProximaEm: proxima ?? null });
-      tx.update(reserva.historico, { resultado: ultimoResultado, status, concluidaEm: atual, operacaoId: reembolso.operacaoId ?? null });
+      tx.update(reserva.historico, {
+        resultado: ultimoResultado, status, concluidaEm: atual, operacaoId: reembolso.operacaoId ?? null,
+        ...(detalheProvedor || {})
+      });
       return reembolsoPublico(reembolso, modo === 'manual');
     });
   }

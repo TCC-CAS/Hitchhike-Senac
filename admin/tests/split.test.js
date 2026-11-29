@@ -17,7 +17,7 @@ delete process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 const { calcularSplit, conferirRepasse, lerTarifaEstimadaBp, sobraArredondamentoTarifa } = await import('../split.js');
 const { cifrar, decifrar, lerChaveCifra, criarOauthMercadoPago, contaOAuthTesteVerificada, contaOAuthFicticiaVerificada } = await import('../mercadopagoOauth.js');
 const { criarTratadorPagamentos } = await import('../pagamentos.js');
-const { agendarReembolso } = await import('../reembolsos.js');
+const { agendarReembolso, resumirRecusaProvedor } = await import('../reembolsos.js');
 const { montarPagamento, definirProvedorParaTeste } = await import('../firebaseMotoristas.js');
 const { server: servidorAdmin } = await import('../server.js');
 const { db: sqliteAdmin } = await import('../db.js');
@@ -1723,4 +1723,82 @@ test('split contas fictícias: R$ 10,00 com sobra de +1 centavo da tarifa aprova
     assert.equal(ctxDup.store.docs.get('pagamentos/auto1').reembolso.ultimoResultado, 'DIVERGENCIA_FINANCEIRA');
     assert.equal(ctxDup.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds')).length, 0);
   } finally { await encerrar(ctxDup.servidor); }
+});
+
+
+test('reembolso: observabilidade segura sanitiza códigos do provedor e registra na tentativa sem vazar dados sensíveis', async () => {
+  assert.deepEqual(resumirRecusaProvedor({
+    status: 400,
+    dados: {
+      error: 'bad_request',
+      message: 'Bearer APP_USR-segredo CPF 123.456.789-00',
+      cause: [
+        { code: 2007, description: 'Saldo insuficiente para passageiro@senacsp.edu.br' },
+        { code: '2007', description: 'duplicado' },
+        { code: 'invalid token with spaces', description: 'descartado' },
+        { code: 'insufficient_funds' }
+      ]
+    }
+  }), {
+    provedorHttpStatus: 400,
+    provedorErroCodigo: 'bad_request',
+    provedorCausasCodigos: ['2007', 'insufficient_funds']
+  });
+
+  const docs = cenario();
+  docs['caronas/carona1'].valor = 10;
+  const ctx = montarFicticio({ firestore: criarFirestore(docs), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctx);
+  ctx.fila.length = 0;
+  ctx.chamadas.length = 0;
+  ctx.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  const base = await iniciar(ctx.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    const mpPago = pagamentoMp({
+      live_mode: true,
+      collector_id: 3796774566,
+      payer: { id: 3797087942 },
+      transaction_amount: 12.5,
+      payment_method_id: 'account_money',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.62 },
+        { type: 'application_fee', amount: 1.87 }
+      ],
+      transaction_details: { net_received_amount: 10.01 }
+    });
+    ctx.fila.push({ status: 200, dados: mpPago });
+    await webhook(base, '987654321');
+    const p = ctx.store.docs.get('pagamentos/auto1');
+    const carona = ctx.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(p, agendarReembolso(p, carona, new Date(ctx.relogio.t)));
+    ctx.fila.push(
+      { status: 200, dados: mpPago },
+      respostaPerfilTeste(3796774566),
+      { status: 200, dados: [] },
+      {
+        status: 400,
+        dados: {
+          error: 'bad_request',
+          message: 'segredo-nao-gravar APP_USR-123456',
+          cause: [{ code: 2007, description: 'dados pessoais nao gravar' }]
+        }
+      },
+      { status: 200, dados: [] }
+    );
+    await ctx.tratar.varrerReembolsos();
+    const tentativa = ctx.store.docs.get('pagamentos/auto1/tentativas_reembolso/1');
+    assert.equal(tentativa.resultado, 'RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO');
+    assert.equal(tentativa.provedorHttpStatus, 400);
+    assert.equal(tentativa.provedorErroCodigo, 'bad_request');
+    assert.deepEqual(tentativa.provedorCausasCodigos, ['2007']);
+    assert.doesNotMatch(JSON.stringify(tentativa), /segredo-nao-gravar|APP_USR-123456|dados pessoais/);
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.podeTentar, true);
+  } finally { await encerrar(ctx.servidor); }
 });
