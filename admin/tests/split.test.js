@@ -1966,6 +1966,11 @@ test('producao split Pix: checkout init_point, webhook reconcilia Pix real, reem
     assert.equal(pagCriado.splitMetodo, 'PIX');
     assert.equal(pagCriado.mpPayerId, null);
 
+    // Webhook assinado em PRODUCAO sem ?pid= (ex.: simulador MP ou pagamento fora do Hitchhike) é confirmado com 200 sem consultar API.
+    const semPid = await webhook(base, '123456', null);
+    assert.equal(semPid.status, 200);
+    assert.equal((await semPid.json()).ignorado, 'evento_sem_contexto_split');
+
     // Webhook reconcilia Pix real (live_mode=true, payment_method_id='pix', comprador real qualquer distinto do motorista/marketplace).
     const mpPixReal = pagamentoMp({
       live_mode: true,

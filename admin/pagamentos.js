@@ -1070,6 +1070,10 @@ export function criarTratadorPagamentos(deps = {}) {
     // Pagamentos em split pertencem à conta do motorista: a consulta usa o token dele (via pid).
     let token = config.accessToken;
     const pid = url.searchParams.get('pid');
+    if (pid === null && (config.ambiente || 'TESTE').trim().toUpperCase() === 'PRODUCAO') {
+      json(res, 200, { ok: true, ignorado: 'evento_sem_contexto_split' });
+      return;
+    }
     if (pid !== null) {
       if (!ID_SEGURO.test(pid)) {
         json(res, 200, { ok: true, ignorado: 'referencia_split_invalida' });
