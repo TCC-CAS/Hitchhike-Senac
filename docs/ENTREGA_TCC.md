@@ -1,3 +1,25 @@
+# Entrega definitiva para apresentação — 29/11/2026
+
+Esta seção substitui a orientação de produção real do relatório histórico abaixo. Por decisão da equipe, a apresentação utiliza exclusivamente o Firebase original e as três contas fictícias já validadas do Mercado Pago. Não realizar cobranças reais.
+
+- Backend e painel: https://hitchihikeadm.up.railway.app (Railway empowering-unity).
+- Download público: https://hitchhike-producao-production.up.railway.app/baixar (o domínio apenas hospeda a distribuição; o APK conecta à demonstração).
+- APK público: https://hitchhike-producao-production.up.railway.app/downloads/hitchhike-apresentacao.apk
+- APK local: entrega/2026-11-29/apresentacao/hitchhike-apresentacao.apk
+- Firebase do APK: hitchhike-9568f. Variante apresentacao, versão 1.0, sem depuração, assinatura acadêmica existente.
+- SHA-256: ff71317d21ba486bdcdb6b902173cf85dffdea11cbe00c1b71095e7c2ec441c6.
+- Os APKs anteriores de demonstração e produção foram preservados, com os hashes históricos abaixo. A instalação atualiza a versão existente; não desinstalar para atualizar.
+
+O backend de demonstração foi empacotado a partir de 7c727f1, alterando apenas as categorias de denúncia. Os arquivos pagamentos.js, mercadopagoOauth.js, reembolsos.js e firebaseMotoristas.js são idênticos à base validada. Credenciais, tarifas, SALDO, split, contas autorizadas e configurações financeiras não foram alterados. O aplicativo seleciona os motivos pelo papel do denunciado na carona; categorias antigas continuam aceitas e legíveis no painel.
+
+Validação desta entrega: 61 testes Android e 16 testes relacionados do backend passaram, sem falhas; compilação e lint vital concluídos; assinatura preservada. Nenhuma cobrança ou devolução foi executada nesta entrega. Split, recebimentos e sincronização de reembolso manual são evidências anteriores informadas pela equipe; reembolso automático em produção real não está comprovado.
+
+O novo Firebase hitchhike-producao-tcc permanece reservado, sem conclusão da configuração e sem adoção por esta entrega. O serviço de produção real mantém MERCADOPAGO_SPLIT_ENABLED=false; o isolamento continua pendente, portanto não autorizar operações financeiras reais. Nenhum dado ou ambiente foi excluído.
+
+Publicação verificada: demonstração bf7c672c-2bb6-4e42-b374-c320b1604493 e distribuição 2b11b158-9e67-4d9b-91c6-ecc7428d5adb, ambas SUCCESS. Página, APK e saúde dos dois serviços responderam HTTP 200; o SHA-256 do download público coincide com o compilado local.
+
+## Relatório histórico preservado (produção real adiada)
+
 # Entrega do Hitchhike — 29/11/2026
 
 Base conferida: branch `feat/railway-integrado`, commit `116cab4`. A revisão final foi autorizada para commit e push exclusivamente dos arquivos de código, testes e documentação necessários. APKs, pacotes, credenciais, bancos e documentos privados permanecem fora do Git. A tag `backup/demo-split-funcional` aponta para `7c727f1`.

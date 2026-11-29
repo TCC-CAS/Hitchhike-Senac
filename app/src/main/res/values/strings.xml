@@ -396,14 +396,22 @@
     <string name="denuncia_enviar">Enviar denúncia</string>
     <string name="denuncia_campos_obrigatorios">Selecione uma categoria e preencha a descrição.</string>
     <string name="denuncia_enviada">Denúncia enviada para análise da administração.</string>
-    <string-array name="denuncia_categorias">
-        <item>Comportamento inadequado</item>
-        <item>Assédio ou discriminação</item>
+    <string-array name="denuncia_motivos_motorista">
         <item>Direção perigosa</item>
+        <item>Veículo diferente do cadastrado</item>
+        <item>Motorista diferente do cadastrado</item>
+        <item>Cobrança indevida</item>
+        <item>Assédio ou desrespeito</item>
+        <item>Atraso excessivo</item>
+        <item>Outros</item>
+    </string-array>
+    <string-array name="denuncia_motivos_passageiro">
+        <item>Comportamento inadequado</item>
         <item>Não comparecimento</item>
-        <item>Divergência nos dados do veículo</item>
-        <item>Problemas com pagamento</item>
-        <item>Suspeita de fraude</item>
+        <item>Danos ou sujeira no veículo</item>
+        <item>Desrespeito às regras da carona</item>
+        <item>Assédio ou desrespeito</item>
+        <item>Atraso excessivo</item>
         <item>Outros</item>
     </string-array>
     <string name="reservas_financeiras_titulo">Pagamentos dos passageiros</string>

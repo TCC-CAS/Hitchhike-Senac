@@ -19,6 +19,7 @@ local.properties
 
 # Firebase
 /app/google-services.json
+/app/src/**/google-services.json
 
 # Documento do TCC
 /app/TCC2_Entrega.docx

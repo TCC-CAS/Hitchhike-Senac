@@ -267,7 +267,7 @@ class DetalheCaronaActivity : AppCompatActivity() {
         binding.btnDenunciar.visibility = if (denunciaDisponivel) View.VISIBLE else View.GONE
         binding.btnDenunciar.setOnClickListener {
             if (denunciaDisponivel) {
-                CaronaComunitariaDialog.denunciar(this, lifecycleScope, caronasBackendRepository, carona.id, situacao.alvosDenuncia)
+                CaronaComunitariaDialog.denunciar(this, lifecycleScope, caronasBackendRepository, carona.id, situacao.alvosDenuncia, carona.motoristaUid)
             }
         }
         exibirReservasFinanceiras(carona.id, situacao.reservasFinanceiras)

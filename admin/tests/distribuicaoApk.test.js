@@ -11,6 +11,8 @@ test('distribuição entrega somente o APK previsto, suporta HEAD e preserva o i
   const bytes = Buffer.from([0x50, 0x4b, 3, 4, 7, 8, 9]);
   await writeFile(join(dir, 'hitchhike-producao.apk'), bytes);
   await writeFile(join(dir, 'producao.json'), JSON.stringify({ sha256: 'a'.repeat(64) }));
+  await writeFile(join(dir, 'hitchhike-apresentacao.apk'), bytes);
+  await writeFile(join(dir, 'apresentacao.json'), JSON.stringify({ pagamentosFicticios: true }));
   let ambiente = 'PRODUCAO';
   const tratar = criarDistribuicaoApk({ ambiente: () => ambiente, artefatosDir: dir });
   const server = createServer(async (req, res) => {
@@ -24,6 +26,8 @@ test('distribuição entrega somente o APK previsto, suporta HEAD e preserva o i
     assert.equal(download.headers.get('content-type'), 'application/vnd.android.package-archive');
     assert.match(download.headers.get('content-disposition'), /attachment/);
     assert.deepEqual(Buffer.from(await download.arrayBuffer()), bytes);
+    assert.deepEqual(Buffer.from(await (await fetch(base + '/downloads/hitchhike-apresentacao.apk')).arrayBuffer()), bytes);
+    assert.equal((await (await fetch(base + '/downloads/apresentacao.json')).json()).pagamentosFicticios, true);
     const head = await fetch(base + '/downloads/hitchhike-producao.apk', { method: 'HEAD' });
     assert.equal(head.status, 200);
     assert.equal(Number(head.headers.get('content-length')), bytes.length);
@@ -34,6 +38,7 @@ test('distribuição entrega somente o APK previsto, suporta HEAD e preserva o i
     ambiente = 'TESTE';
     assert.equal((await fetch(base + '/baixar')).status, 404);
     assert.equal((await fetch(base + '/downloads/hitchhike-producao.apk')).status, 404);
+    assert.equal((await fetch(base + '/downloads/hitchhike-apresentacao.apk')).status, 404);
     ambiente = 'PRODUCAO';
     await rm(join(dir, 'hitchhike-producao.apk'));
     assert.equal((await fetch(base + '/downloads/hitchhike-producao.apk')).status, 404);

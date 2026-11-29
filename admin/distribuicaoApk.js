@@ -16,8 +16,15 @@ export function criarDistribuicaoApk({ ambiente = () => process.env.MERCADOPAGO_
   artefatosDir = join(publicDir, 'downloads') } = {}) {
   return async function tratar(req, res, url) {
     const pagina = paginas.get(url.pathname);
-    const apk = url.pathname === '/downloads/hitchhike-producao.apk';
-    const manifesto = url.pathname === '/downloads/producao.json';
+    const arquivos = new Map([
+      ['/downloads/hitchhike-producao.apk', 'hitchhike-producao.apk'],
+      ['/downloads/producao.json', 'producao.json'],
+      ['/downloads/hitchhike-apresentacao.apk', 'hitchhike-apresentacao.apk'],
+      ['/downloads/apresentacao.json', 'apresentacao.json']
+    ]);
+    const nome = arquivos.get(url.pathname);
+    const apk = nome?.endsWith('.apk');
+    const manifesto = nome?.endsWith('.json');
     if (!pagina && !apk && !manifesto) return false;
     if (String(ambiente() || '').trim().toUpperCase() !== 'PRODUCAO') {
       res.writeHead(404); res.end(); return true;
@@ -26,7 +33,7 @@ export function criarDistribuicaoApk({ ambiente = () => process.env.MERCADOPAGO_
       res.writeHead(405, { Allow: 'GET, HEAD' }); res.end(); return true;
     }
     const arquivo = pagina ? join(publicDir, pagina[0])
-      : join(artefatosDir, apk ? 'hitchhike-producao.apk' : 'producao.json');
+      : join(artefatosDir, nome);
     let info;
     try { info = await stat(arquivo); } catch {
       res.writeHead(404); res.end(); return true;
@@ -36,7 +43,7 @@ export function criarDistribuicaoApk({ ambiente = () => process.env.MERCADOPAGO_
       'Content-Type': pagina ? pagina[1] : apk ? 'application/vnd.android.package-archive' : 'application/json; charset=utf-8',
       'Content-Length': info.size,
       'Cache-Control': 'no-store',
-      ...(apk ? { 'Content-Disposition': 'attachment; filename="hitchhike-producao.apk"' } : {})
+      ...(apk ? { 'Content-Disposition': `attachment; filename="${nome}"` } : {})
     });
     if (req.method === 'HEAD') res.end();
     else {
