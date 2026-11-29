@@ -1,0 +1,12 @@
+.git
+.github
+node_modules
+.env*
+data
+**/*.sqlite*
+**/*.db
+**/*.pdf.enc
+**/*firebase-adminsdk*.json
+**/*serviceAccount*.json
+**/*service-account*.json
+tests
