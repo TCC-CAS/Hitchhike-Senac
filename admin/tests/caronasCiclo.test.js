@@ -6,7 +6,7 @@ import {
   caronaAceitaPagamento, exibicaoDeCarona, motoristaApto, passageiroElegivel, statusExibicao,
   transicaoPermitida
 } from '../caronasCiclo.js';
-import { criarServicoCaronas } from '../caronasApi.js';
+import { criarServicoCaronas, criarTratadorCaronas, definirTratadorCaronasParaTeste } from '../caronasApi.js';
 import { criarServicoDenuncias } from '../denuncias.js';
 
 const AGORA_BASE = Date.parse('2026-11-26T14:00:00.000Z');
@@ -686,3 +686,105 @@ for (const cenario of ['INATIVO', 'SEM_PERFIL']) {
     );
   });
 }
+
+
+test('HTTP server.js: motorista dono aceita e recusa sem sessão administrativa; intruso é bloqueado e /api/caronas continua admin', async () => {
+  const { server } = await import('../server.js');
+  const amb = criarAmbiente([
+    ['caronas/cHttp', {
+      id: 'cHttp',
+      motoristaUid: 'mot1',
+      dataHoraSaida: new Date(SAIDA_FUTURA),
+      vagasTotais: 2,
+      vagasDisponiveis: 2,
+      valor: 20,
+      status: 'ABERTA'
+    }],
+    ['solicitacoes_caronas/cHttp_pass1', {
+      id: 'cHttp_pass1',
+      caronaId: 'cHttp',
+      motoristaUid: 'mot1',
+      passageiroUid: 'pass1',
+      status: 'PENDENTE'
+    }],
+    ['solicitacoes_caronas/cHttp_pass2', {
+      id: 'cHttp_pass2',
+      caronaId: 'cHttp',
+      motoristaUid: 'mot1',
+      passageiroUid: 'pass2',
+      status: 'PENDENTE'
+    }]
+  ]);
+  const tokens = {
+    'token-motorista-valido-1234567890': { uid: 'mot1', email: 'mariana@senacsp.edu.br', email_verified: true },
+    'token-passageiro-valido-123456789': { uid: 'pass1', email: 'pedro@senacsp.edu.br', email_verified: true },
+    'token-intruso-valido-123456789012': { uid: 'intruso', email: 'intruso@senac.br', email_verified: true }
+  };
+  definirTratadorCaronasParaTeste(criarTratadorCaronas({
+    servico: amb.servico,
+    firestore: () => amb.fs,
+    agoraMs: () => amb.agora(),
+    verificarToken: async t => {
+      if (!tokens[t]) throw new Error('inválido');
+      return tokens[t];
+    }
+  }));
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const semToken = await fetch(`${base}/api/caronas/cHttp/solicitacoes/pass1/aceitar`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    assert.equal(semToken.status, 401);
+    assert.equal((await semToken.json()).codigo, 'NAO_AUTENTICADO');
+
+    const malformada = await fetch(`${base}/api/caronas/cHttp/solicitacoes//aceitar`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    assert.equal(malformada.status, 404);
+
+    for (const tk of ['token-passageiro-valido-123456789', 'token-intruso-valido-123456789012']) {
+      const rAceitar = await fetch(`${base}/api/caronas/cHttp/solicitacoes/pass1/aceitar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tk}` },
+        body: '{}'
+      });
+      assert.equal(rAceitar.status, 403);
+      assert.equal((await rAceitar.json()).codigo, 'NAO_EH_MOTORISTA');
+
+      const rRecusar = await fetch(`${base}/api/caronas/cHttp/solicitacoes/pass2/recusar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tk}` },
+        body: '{}'
+      });
+      assert.equal(rRecusar.status, 403);
+      assert.equal((await rRecusar.json()).codigo, 'NAO_EH_MOTORISTA');
+    }
+
+    const aceita = await fetch(`${base}/api/caronas/cHttp/solicitacoes/pass1/aceitar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-motorista-valido-1234567890' },
+      body: '{}'
+    });
+    assert.equal(aceita.status, 200);
+    assert.equal((await aceita.json()).status, 'ACEITA');
+    assert.equal(amb.fs.docs.get('solicitacoes_caronas/cHttp_pass1').status, 'ACEITA');
+    assert.equal(amb.fs.docs.get('caronas/cHttp').vagasDisponiveis, 1);
+
+    const recusa = await fetch(`${base}/api/caronas/cHttp/solicitacoes/pass2/recusar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-motorista-valido-1234567890' },
+      body: '{}'
+    });
+    assert.equal(recusa.status, 200);
+    assert.equal((await recusa.json()).status, 'RECUSADA');
+    assert.equal(amb.fs.docs.get('solicitacoes_caronas/cHttp_pass2').status, 'RECUSADA');
+
+    const adminRota = await fetch(`${base}/api/caronas`);
+    assert.equal(adminRota.status, 401);
+    assert.match((await adminRota.json()).error, /administrador/i);
+  } finally {
+    definirTratadorCaronasParaTeste(null);
+    await new Promise(r => server.close(r));
+  }
+});

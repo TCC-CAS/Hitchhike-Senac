@@ -10,7 +10,7 @@ export function meiosDoSplit(metodo) {
   const permitido = { PIX: 'bank_transfer', CARTAO: 'credit_card', SALDO: 'account_money' }[metodo];
   return {
     excluded_payment_types: TIPOS.filter(id => id !== permitido).map(id => ({ id })),
-    ...(metodo === 'CARTAO' ? { installments: 1 } : {}),
+    ...(metodo === 'CARTAO' ? { installments: 1, default_installments: 1 } : {}),
     ...(metodo === 'PIX' ? { default_payment_method_id: 'pix' } : {})
   };
 }

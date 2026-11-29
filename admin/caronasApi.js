@@ -767,7 +767,13 @@ export function criarTratadorCaronas(deps = {}) {
   const tratador = async function tratarCaronas(req, res, url) {
     const caminho = url.pathname;
     const rota = ROTAS.map(([re, metodo, fn]) => [re.exec(caminho), metodo, fn]).find(([m]) => m);
-    if (!rota) return false;
+    if (!rota) {
+      if (caminho.startsWith('/api/caronas/') || caminho === '/api/avaliacoes' || caminho.startsWith('/api/reputacao/')) {
+        json(res, 404, { error: 'Rota não encontrada.', codigo: 'NAO_ENCONTRADA' });
+        return true;
+      }
+      return false;
+    }
     try {
       const [m, metodo, fn] = rota;
       if (req.method !== metodo) falhar(405, 'METODO', 'Método não permitido.');

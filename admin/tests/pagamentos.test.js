@@ -13,13 +13,24 @@ process.env.DB_PATH = join(temp, 'test.sqlite');
 delete process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 delete process.env.MERCADOPAGO_ACCESS_TOKEN;
 delete process.env.MERCADOPAGO_WEBHOOK_SECRET;
-const { calcularValores, criarTratadorPagamentos, assinaturaWebhookValida } = await import('../pagamentos.js');
+const { calcularValores, criarTratadorPagamentos, assinaturaWebhookValida, basePublicaPagamentos } = await import('../pagamentos.js');
 const { db: sqlite } = await import('../db.js');
 const { server: servidorAdmin } = await import('../server.js');
 
 const TOKEN_FIREBASE_VALIDO = 'token-firebase-de-teste-aaaaaaaaaaaaaaaa';
 const SEGREDO = 'segredo-de-teste-do-webhook';
 const AGORA = new Date('2026-11-15T12:00:00.000Z');
+
+test('notificações reutilizam a origem HTTPS do callback OAuth e respeitam a base explícita', () => {
+  const callback = 'https://tunel.example.test/api/mercadopago/oauth/callback';
+  assert.equal(basePublicaPagamentos(undefined, callback), 'https://tunel.example.test');
+  assert.equal(basePublicaPagamentos('https://backend.example.test/', callback), 'https://backend.example.test');
+  for (const invalido of [undefined, 'invalido', callback.replace('https:', 'http:'),
+    callback + '?code=privado', callback + '#fragmento', callback.replace('/callback', '/outro'),
+    callback.replace('https://', 'https://usuario@'), callback.replace('.test/', '.test:444/')]) {
+    assert.equal(basePublicaPagamentos('', invalido), '');
+  }
+});
 
 const criarFirestore = inicial => criarFirestoreFalso(Object.entries(inicial));
 

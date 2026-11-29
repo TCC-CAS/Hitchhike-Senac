@@ -113,6 +113,10 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     const titular = await mercadoPago('/users/me', { token });
     if (!titular.ok) return esperaApi();
     if (idMp(titular.dados?.id) !== idMp(mp.collector_id)) return falha('RECEBEDOR_NAO_VALIDADO');
+    if (p.splitModoTeste === 'CONTAS_FICTICIAS' && (titular.dados?.site_id !== 'MLB'
+      || !Array.isArray(titular.dados?.tags) || !titular.dados.tags.includes('test_user'))) {
+      return falha('RECEBEDOR_NAO_VALIDADO');
+    }
 
     const rotaReembolso = `${rota}/refunds`;
     const ler = async () => {
