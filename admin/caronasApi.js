@@ -511,7 +511,9 @@ export function criarServicoCaronas(deps = {}) {
           const bloqueante = pagamentoQueBloqueiaCheckout(proprios);
           const exibido = bloqueante || proprios.sort((a, b) => (millis(b.criadoEm) ?? 0) - (millis(a.criadoEm) ?? 0))[0];
           if (exibido) pagamento = { id: exibido.id, status: statusPagamentoExibicao(exibido, agora),
-            modoCheckout: exibido.split === true ? 'TESTE_COM_SPLIT' : 'TESTE_SEM_SPLIT',
+            modoCheckout: exibido.ambiente === 'PRODUCAO'
+              ? 'PRODUCAO_COM_SPLIT'
+              : (exibido.split === true ? 'TESTE_COM_SPLIT' : 'TESTE_SEM_SPLIT'),
             ...(exibido.reembolso ? { reembolso: reembolsoPublico(exibido.reembolso) } : {}) };
           podePagar = aceito && (!bloqueante || preferenciaSemCobranca(bloqueante)) && caronaAceitaPagamento(carona, agora);
         }

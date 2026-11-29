@@ -181,3 +181,27 @@ Utilize o cartão Mastercard fictício `5480 8328 0103 3311`, CVV `123`, validad
 A preferência envia `installments=1` e `default_installments=1`. A conciliação exige `payment_type_id=credit_card`, `installments=1`, `live_mode=false`, comprador e recebedor esperados, valor e moeda corretos. As credenciais vêm do OAuth sandbox verificado e os registros são criados em ambiente `TESTE`. O cartão é uma exceção exclusiva da homologação; `MERCADOPAGO_SPLIT_SOMENTE_PIX=true` permanece ativo e os parâmetros de precificação Pix são preservados. Esta etapa não habilita pagamentos de produção.
 
 Confira os extratos das contas de teste motorista e Marketplace, a captura autenticada e a conferência de repasses no painel Hitchhike. O total continua base mais 25%, e a comissão enviada é esse acréscimo menos a tarifa estimada do cartão. O recebimento integral da base pelo motorista exige que a tarifa efetiva corresponda ao cálculo configurado. O estado `DIVERGENTE` exige consulta da causa antes de outra cobrança. Pix permanece reservado à versão definitiva e sua homologação está pendente.
+
+---
+
+## Operação em Produção (Mercado Pago Real — Checkout Pro + Pix Exclusivo + Split 1:1 + Reembolso Automático)
+
+A configuração de produção é **totalmente separada** da demonstração de teste e está documentada em [admin/.env.production.example](../.env.production.example). Por padrão (`MERCADOPAGO_AMBIENTE` ausente ou `TESTE`), o servidor preserva integralmente o modo de demonstração existente.
+
+### Pré-requisitos oficiais do Mercado Pago para produção
+1. **Conta real proprietária do Marketplace (KYC nível 6, `site_id=MLB`, sem tag `test_user`):**
+   - Criar uma aplicação do tipo **Marketplace** no painel Mercado Pago Developers da conta **real** da plataforma (nunca reutilizar a aplicação da conta fictícia `3887138532`).
+   - Ativar as **Credenciais de produção** (`MERCADOPAGO_CLIENT_ID`, `MERCADOPAGO_CLIENT_SECRET`), informar o ID numérico real em `MERCADOPAGO_MARKETPLACE_ID` e habilitar as permissões OAuth (`read`, `write`, `offline_access`).
+2. **Contas reais dos motoristas (KYC nível 6, `site_id=MLB`, sem tag `test_user`):**
+   - Cada motorista autoriza o aplicativo via OAuth (`POST /api/mercadopago/oauth/iniciar`). O servidor rejeita automaticamente contas fictícias (`test_user`), tokens `TEST-` ou `live_mode=false`, e tokens pertencentes à conta do Marketplace.
+   - Os tokens cifrados no SQLite são isolados por `modo_teste='PRODUCAO'`, `client_id` e `marketplace_id`: tokens da demonstração jamais são reutilizados em produção e vice-versa.
+3. **URL HTTPS, Redirect URI e Webhook em Modo de produção:**
+   - Cadastrar `https://<dominio-producao>/api/mercadopago/oauth/callback` em **URLs de redirecionamento**.
+   - Cadastrar `https://<dominio-producao>/api/pagamentos/webhook` em **Webhooks → Modo de produção** com o evento **Pagamentos** marcado e salvar a **Assinatura secreta** em `MERCADOPAGO_WEBHOOK_SECRET`.
+4. **Pix exclusivo e tarifa confirmada:**
+   - Em `MERCADOPAGO_AMBIENTE=PRODUCAO`, o backend exige obrigatoriamente `MERCADOPAGO_SPLIT_ENABLED=true`, `MERCADOPAGO_SPLIT_TEST_METHOD=PIX`, `MERCADOPAGO_SPLIT_SOMENTE_PIX=true`, `MERCADOPAGO_SPLIT_CHECKOUT_URL=init_point`, `PUBLIC_BASE_URL` HTTPS e `MERCADOPAGO_TARIFA_PIX_PERCENT` confirmado no painel (*Seu negócio → Custos → Checkouts*, tipicamente `0.99`).
+   - Como o Checkout Pro não permite excluir `account_money` na preferência, a conciliação bloqueia qualquer pagamento cujo `payment_method_id` não seja `pix` (marcando `DIVERGENTE`).
+   - Qualquer variável de contas fictícias (`MERCADOPAGO_TEST_*`, `MERCADOPAGO_OAUTH_TEST_DRIVER_IDS`, `MERCADOPAGO_SPLIT_TEST_BUYERS`, `MERCADOPAGO_DEMO_PAYMENT_METHOD`) bloqueia a operação em produção (`HTTP 503`).
+5. **Reembolso automático via API (`POST /v1/payments/{id}/refunds`):**
+   - Com `MERCADOPAGO_REFUNDS_ENABLED=true`, o cancelamento ou expiração da carona agenda e executa o estorno integral usando o token OAuth `APP_USR-` real do motorista, chave única `X-Idempotency-Key` e o cabeçalho oficial de contingência Pix **`X-Render-In-Process-Refunds: true`**.
+   - Respostas `in_process` permanecem em `REEMBOLSO_EM_PROCESSAMENTO` até confirmação via `GET /v1/payments/{id}/refunds` (`approved`), sem duplicar solicitações.

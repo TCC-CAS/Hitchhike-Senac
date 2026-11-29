@@ -7,7 +7,7 @@ import { getAuth } from 'firebase-admin/auth';
 import { FieldPath } from 'firebase-admin/firestore';
 import { obterFirestore } from './firebaseMotoristas.js';
 import { calcularSplit, conferirRepasse, lerTarifaEstimadaBp, meiosDoSplit, meioSplitConfere, sobraArredondamentoTarifa } from './split.js';
-import { criarOauthMercadoPago, contaOAuthTesteVerificada, contaOAuthFicticiaVerificada } from './mercadopagoOauth.js';
+import { criarOauthMercadoPago, contaOAuthTesteVerificada, contaOAuthFicticiaVerificada, contaOAuthRealVerificada } from './mercadopagoOauth.js';
 import { caronaAceitaPagamento, caronaPrazoDeInicioEncerrado, millis, pagamentoQueBloqueiaCheckout,
   preferenciaSemCobranca, statusPagamentoExibicao } from './caronasCiclo.js';
 import { agendarReembolso, criarProcessadorReembolsos, reembolsoPublico, reservaRemovida } from './reembolsos.js';
@@ -52,7 +52,9 @@ function urlCheckoutMp(valor, prefId, campo) {
   } catch { return null; }
 }
 
-const modoCheckout = p => p.split === true ? 'TESTE_COM_SPLIT' : 'TESTE_SEM_SPLIT';
+const modoCheckout = p => p.ambiente === 'PRODUCAO'
+  ? 'PRODUCAO_COM_SPLIT'
+  : (p.split === true ? 'TESTE_COM_SPLIT' : 'TESTE_SEM_SPLIT');
 
 export function basePublicaPagamentos(base, redirectUri) {
   if (base) return base.replace(/\/+$/, '');
@@ -130,6 +132,7 @@ function data(valor) {
 export function criarTratadorPagamentos(deps = {}) {
   const d = {
     config: () => ({
+      ambiente: (process.env.MERCADOPAGO_AMBIENTE || 'TESTE').trim().toUpperCase(),
       accessToken: process.env.MERCADOPAGO_ACCESS_TOKEN || '',
       webhookSecret: [process.env.MERCADOPAGO_WEBHOOK_SECRET, process.env.MERCADOPAGO_WEBHOOK_SECRET_PRODUCAO].filter(Boolean).join(','),
       baseUrl: basePublicaPagamentos(process.env.PUBLIC_BASE_URL, process.env.MERCADOPAGO_REDIRECT_URI),
@@ -145,8 +148,10 @@ export function criarTratadorPagamentos(deps = {}) {
       splitAtivo: process.env.MERCADOPAGO_SPLIT_ENABLED === 'true',
       oauthModoTeste: process.env.MERCADOPAGO_OAUTH_TEST_MODE || 'SANDBOX',
       testeMarketplaces: idsTeste(process.env.MERCADOPAGO_TEST_MARKETPLACE_IDS),
+      marketplaceProducaoId: idMp(process.env.MERCADOPAGO_MARKETPLACE_ID || ''),
       clientId: process.env.MERCADOPAGO_CLIENT_ID || '',
-      urlCheckoutSplit: process.env.MERCADOPAGO_SPLIT_CHECKOUT_URL || 'sandbox_init_point',
+      urlCheckoutSplit: process.env.MERCADOPAGO_SPLIT_CHECKOUT_URL
+        || ((process.env.MERCADOPAGO_AMBIENTE || 'TESTE').trim().toUpperCase() === 'PRODUCAO' ? 'init_point' : 'sandbox_init_point'),
       // Tarifa Mercado Pago ESTIMADA (%). Sem valor configurado o split não é habilitado.
       tarifaBp: lerTarifaEstimadaBp(process.env.MERCADOPAGO_TARIFA_PIX_PERCENT || ''),
       tarifaCartaoBp: lerTarifaEstimadaBp(process.env.MERCADOPAGO_TARIFA_CARTAO_PERCENT || ''),
@@ -179,7 +184,14 @@ export function criarTratadorPagamentos(deps = {}) {
 
   async function tokenDoSplit(p) {
     const conta = await oauth.obterContaMotorista(p.motoristaUid);
-    if (!contaOAuthTesteVerificada(conta) || conta.collectorId !== p.mpCollectorId) return '';
+    if (!conta || conta.collectorId !== p.mpCollectorId) return '';
+    if (p.ambiente === 'PRODUCAO' || p.splitModoTeste === 'PRODUCAO') {
+      if (!contaOAuthRealVerificada(conta)) return '';
+      if (conta.marketplaceId !== p.mpMarketplaceId) return '';
+      if (p.mpClientId && conta.clientId !== p.mpClientId) return '';
+      return conta.accessToken;
+    }
+    if (!contaOAuthTesteVerificada(conta)) return '';
     const modoRegistro = p.splitModoTeste || 'SANDBOX';
     const modoConta = conta.modoTeste || 'SANDBOX';
     if (modoRegistro !== modoConta) return '';
@@ -191,9 +203,9 @@ export function criarTratadorPagamentos(deps = {}) {
     return conta.accessToken;
   }
 
-  async function mercadoPago(caminho, { method = 'GET', body, chaveIdempotencia, token } = {}) {
+  async function mercadoPago(caminho, { method = 'GET', body, chaveIdempotencia, token, headers = {} } = {}) {
     const accessToken = token || d.config().accessToken;
-    const cabecalhos = { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' };
+    const cabecalhos = { ...headers, Authorization: `Bearer ${accessToken}`, Accept: 'application/json' };
     if (body) cabecalhos['Content-Type'] = 'application/json';
     if (chaveIdempotencia) cabecalhos['X-Idempotency-Key'] = chaveIdempotencia;
     const resposta = await d.fetch(MP_API + caminho, {
@@ -229,6 +241,24 @@ export function criarTratadorPagamentos(deps = {}) {
     if (mp.currency_id !== 'BRL' || !valorConfere) return false;
     if (atual.split === true) {
       const marketplace = idMp(atual.mpMarketplaceId);
+      const ambienteConfig = (config.ambiente || 'TESTE').trim().toUpperCase();
+      if (atual.ambiente === 'PRODUCAO') {
+        const emailTeste = typeof mp.payer?.email === 'string' && /@testuser\.com$/i.test(mp.payer.email.trim());
+        const contaminadoPorTeste = Boolean(config.testeCompradores?.length || config.testeVendedores?.length
+          || config.testeMarketplaces?.length || config.compradoresSplit?.size);
+        return ambienteConfig === 'PRODUCAO'
+          && !contaminadoPorTeste
+          && atual.splitPreferenciaConfirmada === true
+          && atual.splitModoTeste === 'PRODUCAO'
+          && atual.splitMetodo === 'PIX'
+          && mp.live_mode === true
+          && Boolean(marketplace) && marketplace !== coletor && marketplace !== comprador
+          && (!config.marketplaceProducaoId || marketplace === config.marketplaceProducaoId)
+          && coletor && coletor === atual.mpCollectorId
+          && comprador && comprador !== coletor && !emailTeste
+          && meioSplitConfere('PIX', mp);
+      }
+      if (ambienteConfig !== 'TESTE') return false;
       const modoFicticio = atual.splitModoTeste === 'CONTAS_FICTICIAS'
         && atual.splitIsolamentoFicticioConfirmado === true
         && Boolean(marketplace) && Boolean(config.testeMarketplaces?.includes(marketplace))
@@ -394,7 +424,8 @@ export function criarTratadorPagamentos(deps = {}) {
   }
 
   async function conferirPreferenciaAnterior(db, p, config) {
-    if (!preferenciaSemCobranca(p) || p.ambiente !== 'TESTE') return null;
+    const ambienteAtivo = (config.ambiente || 'TESTE').trim().toUpperCase();
+    if (!preferenciaSemCobranca(p) || !['TESTE', 'PRODUCAO'].includes(p.ambiente) || p.ambiente !== ambienteAtivo) return null;
     try {
       const token = p.split === true ? await tokenDoSplit(p) : config.accessToken;
       if (!token) return null;
@@ -420,7 +451,11 @@ export function criarTratadorPagamentos(deps = {}) {
       if (!expirada) {
         if (p.checkoutEncerradoEm || pref.expires !== true || !Number.isFinite(fim) || fim <= agora
           || (p.split === true) !== (config.splitAtivo === true)) return null;
-        if (p.split === true && (config.compradoresSplit?.get(p.passageiroUid) !== p.mpPayerId
+        if (p.split === true && p.ambiente === 'PRODUCAO') {
+          if (p.splitModoTeste !== 'PRODUCAO' || p.splitMetodo !== 'PIX'
+            || (p.mpClientId && config.clientId && p.mpClientId !== config.clientId)
+            || (config.marketplaceProducaoId && p.mpMarketplaceId !== config.marketplaceProducaoId)) return null;
+        } else if (p.split === true && (config.compradoresSplit?.get(p.passageiroUid) !== p.mpPayerId
           || !config.testeCompradores?.includes(p.mpPayerId)
           || (p.splitModoTeste || 'SANDBOX') !== (config.oauthModoTeste || 'SANDBOX')
           || ((p.splitModoTeste || 'SANDBOX') === 'CONTAS_FICTICIAS' && (p.splitIsolamentoFicticioConfirmado !== true
@@ -487,11 +522,12 @@ export function criarTratadorPagamentos(deps = {}) {
 
   /** Encerra ou programa apenas a preferência. Pagamentos já iniciados continuam conciliáveis. */
   async function programarCheckout(p, fimMs, db = banco()) {
-    if (p.ambiente !== 'TESTE' || !ID_SEGURO.test(p.id)) return false;
+    const ambienteAtivo = (d.config().ambiente || 'TESTE').trim().toUpperCase();
+    if (!['TESTE', 'PRODUCAO'].includes(p.ambiente) || p.ambiente !== ambienteAtivo || !ID_SEGURO.test(p.id)) return false;
     const ref = db.collection('pagamentos').doc(p.id);
     const reserva = await db.runTransaction(async tx => {
       const atual = (await tx.get(ref)).data();
-      if (!atual || atual.ambiente !== 'TESTE') return null;
+      if (!atual || atual.ambiente !== ambienteAtivo) return null;
       const vence = millis(atual.checkoutVenceEm);
       if (atual.checkoutEncerradoEm || (vence !== null && vence <= fimMs)) return { concluida: true };
       if (atual.checkoutEmCriacao || atual.checkoutIncerto || !atual.mpPreferenceId) return null;
@@ -567,7 +603,8 @@ export function criarTratadorPagamentos(deps = {}) {
       const { docs } = await (cursor ? consulta.startAfter(cursor) : consulta).get();
       for (const doc of docs) {
         const p = { ...doc.data(), id: doc.id };
-        if (!p.mpPreferenceId || p.ambiente !== 'TESTE' || !ID_SEGURO.test(p.caronaId || '')) continue;
+        const ambienteAtivo = (d.config().ambiente || 'TESTE').trim().toUpperCase();
+        if (!p.mpPreferenceId || p.ambiente !== ambienteAtivo || !ID_SEGURO.test(p.caronaId || '')) continue;
         if (p.checkoutEncerradoEm && (!preferenciaSemCobranca(p) || p.checkoutSemPagamentoEm)) continue;
         const c = (await db.collection('caronas').doc(p.caronaId).get()).data();
         const agora = d.agora().getTime();
@@ -656,40 +693,74 @@ export function criarTratadorPagamentos(deps = {}) {
     }
 
     // Split 1:1 (desligado por padrão): usa a conta OAuth do motorista e marketplace_fee.
+    const ambiente = (config.ambiente || 'TESTE').trim().toUpperCase();
+    if (!['TESTE', 'PRODUCAO'].includes(ambiente)) falhar(503, 'Configure um ambiente Mercado Pago válido (TESTE ou PRODUCAO).');
+    const emProducao = ambiente === 'PRODUCAO';
+    if (emProducao) {
+      if (!config.splitAtivo) falhar(503, 'A operação em produção exige split 1:1 habilitado.');
+      if (config.testeCompradores?.length || config.testeVendedores?.length || config.testeMarketplaces?.length
+        || config.compradoresSplit?.size || config.meioDemonstracao) {
+        falhar(503, 'A configuração de produção não permite contas ou modos de teste.');
+      }
+      if (!/^https:\/\/[^\s/]+/.test(config.baseUrl)) {
+        falhar(503, 'A operação em produção exige PUBLIC_BASE_URL HTTPS válida.');
+      }
+    }
     let split = null;
     if (config.splitAtivo) {
-      const modoTeste = config.oauthModoTeste || 'SANDBOX';
-      if (!['SANDBOX', 'CONTAS_FICTICIAS'].includes(modoTeste)) {
+      const modoTeste = emProducao ? 'PRODUCAO' : (config.oauthModoTeste || 'SANDBOX');
+      if (!emProducao && !['SANDBOX', 'CONTAS_FICTICIAS'].includes(modoTeste)) {
         falhar(503, 'Configure um modo de teste OAuth válido para o split.');
       }
-      const modoFicticio = modoTeste === 'CONTAS_FICTICIAS';
-      const campoCheckout = config.urlCheckoutSplit || 'sandbox_init_point';
+      const modoFicticio = !emProducao && modoTeste === 'CONTAS_FICTICIAS';
+      const campoCheckout = config.urlCheckoutSplit || (emProducao ? 'init_point' : 'sandbox_init_point');
       if (!['init_point', 'sandbox_init_point'].includes(campoCheckout)) {
         falhar(503, 'Configure uma URL de checkout válida para o split.');
       }
       const metodo = config.metodoSplit || 'PIX';
       const meios = meiosDoSplit(metodo);
-      if (!meios || (metodo === 'PIX' && config.restringirPix !== true)) falhar(503, 'Configure um meio de teste válido para o split.');
+      if (!meios || (metodo === 'PIX' && config.restringirPix !== true)) falhar(503, 'Configure um meio de pagamento válido para o split.');
+      if (emProducao && (metodo !== 'PIX' || campoCheckout !== 'init_point' || config.restringirPix !== true)) {
+        falhar(503, 'A operação em produção exige Pix exclusivo e init_point.');
+      }
       if (modoFicticio && (metodo !== 'SALDO' || campoCheckout !== 'init_point' || config.restringirPix !== true)) {
         falhar(503, 'A homologação por contas fictícias exige método SALDO, init_point e restrição Pix preservada.');
       }
       const tarifaBp = { PIX: config.tarifaBp, CARTAO: config.tarifaCartaoBp, SALDO: config.tarifaSaldoBp }[metodo];
       if (!Number.isSafeInteger(tarifaBp)) falhar(503, 'Configure a tarifa estimada do meio escolhido para o split.');
-      if (!config.compradoresSplit?.size || !config.testeCompradores?.length) {
-        falhar(503, 'Configure o vínculo entre o passageiro e o comprador de teste no servidor.');
+      let comprador = null;
+      if (!emProducao) {
+        if (!config.compradoresSplit?.size || !config.testeCompradores?.length) {
+          falhar(503, 'Configure o vínculo entre o passageiro e o comprador de teste no servidor.');
+        }
+        if (modoFicticio && !config.testeMarketplaces?.length) {
+          falhar(503, 'Configure a conta Marketplace fictícia autorizada no servidor.');
+        }
+        comprador = config.compradoresSplit.get(uid);
+        if (!comprador || !config.testeCompradores.includes(comprador)) falhar(403, 'Este passageiro não está autorizado para o teste de split.');
       }
-      if (modoFicticio && !config.testeMarketplaces?.length) {
-        falhar(503, 'Configure a conta Marketplace fictícia autorizada no servidor.');
-      }
-      const comprador = config.compradoresSplit.get(uid);
-      if (!comprador || !config.testeCompradores.includes(comprador)) falhar(403, 'Este passageiro não está autorizado para o teste de split.');
       const conta = await oauth.obterContaMotorista(dadosCarona.motoristaUid);
       if (!conta) falhar(409, 'O motorista ainda não vinculou a conta do Mercado Pago.');
-      if (!contaOAuthTesteVerificada(conta) || comprador === conta.collectorId) {
+      if (emProducao) {
+        if (!contaOAuthRealVerificada(conta)) {
+          falhar(403, 'O vínculo OAuth do motorista não corresponde a uma conta real de produção.');
+        }
+      } else if (!contaOAuthTesteVerificada(conta) || comprador === conta.collectorId) {
         falhar(403, 'O split exige contas de teste distintas e uma credencial de teste verificada do motorista.');
       }
       let marketplace = null;
-      if (modoFicticio) {
+      if (emProducao) {
+        try {
+          marketplace = await oauth.confirmarMarketplaceReal();
+        } catch (erro) {
+          falhar(erro?.status || 403, erro?.message || 'Não foi possível confirmar a conta Marketplace real.');
+        }
+        if (!marketplace || marketplace.marketplaceId !== conta.marketplaceId
+          || marketplace.clientId !== conta.clientId || marketplace.marketplaceId === conta.collectorId
+          || (config.marketplaceProducaoId && marketplace.marketplaceId !== config.marketplaceProducaoId)) {
+          falhar(403, 'A conta Marketplace real não coincide com o vínculo OAuth do motorista.');
+        }
+      } else if (modoFicticio) {
         if (!contaOAuthFicticiaVerificada(conta) || !config.testeMarketplaces.includes(conta.marketplaceId)) {
           falhar(403, 'O vínculo OAuth do motorista não corresponde à homologação por contas fictícias.');
         }
@@ -710,7 +781,11 @@ export function criarTratadorPagamentos(deps = {}) {
       if (!calculo.viavel) falhar(422, 'Valor insuficiente para dividir o pagamento.');
       const titular = await mercadoPago('/users/me', { token: conta.accessToken });
       if (!titular.ok || idMp(titular.dados?.id) !== conta.collectorId) {
-        falhar(403, 'Não foi possível confirmar a conta de teste vinculada ao motorista.');
+        falhar(403, 'Não foi possível confirmar a conta vinculada ao motorista.');
+      }
+      if (emProducao && (titular.dados?.site_id !== 'MLB'
+        || (Array.isArray(titular.dados?.tags) && titular.dados.tags.includes('test_user')))) {
+        falhar(403, 'Contas fictícias não são permitidas em produção. O motorista deve vincular uma conta real brasileira.');
       }
       if (modoFicticio && (titular.dados?.site_id !== 'MLB'
         || !Array.isArray(titular.dados?.tags) || !titular.dados.tags.includes('test_user'))) {
@@ -753,7 +828,7 @@ export function criarTratadorPagamentos(deps = {}) {
     const corpoPreferencia = {
       items: [{
         id: caronaId,
-        title: 'Carona Hitchhike (pagamento de teste)',
+        title: emProducao ? 'Carona Hitchhike' : 'Carona Hitchhike (pagamento de teste)',
         quantity: 1,
         currency_id: 'BRL',
         unit_price: reais(valores.totalCentavos)
@@ -791,7 +866,7 @@ export function criarTratadorPagamentos(deps = {}) {
       total: reais(valores.totalCentavos),
       taxaPercentual: TAXA_PERCENTUAL,
       moeda: 'BRL',
-      ambiente: 'TESTE',
+      ambiente,
       status: 'PENDENTE',
       mpPreferenceId: null,
       mpPaymentId: null,
@@ -892,26 +967,26 @@ export function criarTratadorPagamentos(deps = {}) {
       return disponivel;
     });
     if (split && !splitConfirmado) {
-      console.warn('Preferência de teste com split não confirmada.', { http: criada.status, vigenciaConfirmada, urlConfirmada: Boolean(urlCheckout) });
-      void programarCheckout({ id: pagamentoId, ambiente: 'TESTE' }, d.agora().getTime(), db).catch(() => {});
-      falhar(502, 'O Mercado Pago não confirmou a preferência de teste com split. Consulte a cobrança existente.');
+      console.warn('Preferência com split não confirmada.', { http: criada.status, vigenciaConfirmada, urlConfirmada: Boolean(urlCheckout) });
+      void programarCheckout({ id: pagamentoId, ambiente }, d.agora().getTime(), db).catch(() => {});
+      falhar(502, 'O Mercado Pago não confirmou a preferência com split. Consulte a cobrança existente.');
     }
     if (!vigenciaConfirmada || typeof urlCheckout !== 'string' || !demonstracaoConfirmada) {
       if (demonstracao && !demonstracaoConfirmada) {
-        void programarCheckout({ id: pagamentoId, ambiente: 'TESTE' }, d.agora().getTime(), db).catch(() => {});
+        void programarCheckout({ id: pagamentoId, ambiente }, d.agora().getTime(), db).catch(() => {});
       }
-      console.warn('Checkout de teste com resposta inconclusiva.', { http: criada.status, vigenciaConfirmada, urlConfirmada: Boolean(urlCheckout) });
+      console.warn('Checkout com resposta inconclusiva.', { http: criada.status, vigenciaConfirmada, urlConfirmada: Boolean(urlCheckout) });
       falhar(502, 'O Mercado Pago não confirmou os dados do checkout. Consulte a cobrança existente antes de tentar novamente.');
     }
     const caronaDepois = await db.collection('caronas').doc(caronaId).get();
     if (!caronaDepois.exists || !caronaAceitaPagamento(caronaDepois.data() || {}, d.agora().getTime())) {
-      void programarCheckout({ id: pagamentoId, ambiente: 'TESTE' }, d.agora().getTime(), db).catch(() => {});
+      void programarCheckout({ id: pagamentoId, ambiente }, d.agora().getTime(), db).catch(() => {});
       falhar(409, 'O prazo da carona encerrou durante a criação do checkout. Consulte o pagamento registrado.');
     }
     const atual = pagamentoQueBloqueiaCheckout((await pagamentosDoPedido.get()).docs.map(doc => ({ ...doc.data(), id: doc.id })));
     if (!checkoutDisponivel || atual?.id !== pagamentoId || !preferenciaSemCobranca(atual)
       || atual.checkoutEncerradoEm || expiracao <= d.agora().getTime()) {
-      void programarCheckout({ id: pagamentoId, ambiente: 'TESTE' }, d.agora().getTime(), db).catch(() => {});
+      void programarCheckout({ id: pagamentoId, ambiente }, d.agora().getTime(), db).catch(() => {});
       falhar(409, 'O checkout não está mais disponível. Atualize a situação do pagamento.');
     }
     respostaCheckout(res, 201, reserva, urlCheckout);

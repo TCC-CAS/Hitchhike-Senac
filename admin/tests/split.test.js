@@ -1802,3 +1802,284 @@ test('reembolso: observabilidade segura sanitiza códigos do provedor e registra
     assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.podeTentar, true);
   } finally { await encerrar(ctx.servidor); }
 });
+
+// ───────────────────────── Operação Real (PRODUCAO — Pix + Split 1:1 + Reembolso API) ─────────────────────────
+
+const TOKEN_MKT_REAL = 'APP_USR-mkt-real-99001122';
+const TOKEN_MOT_REAL = 'APP_USR-mot-real-88001122';
+const respostaClientCredsReal = (extra = {}) => ({
+  status: 200,
+  dados: { access_token: TOKEN_MKT_REAL, token_type: 'bearer', expires_in: 21600, user_id: 9001001, ...extra }
+});
+const respostaPerfilReal = (id = 9002002, extra = {}) => ({
+  status: 200,
+  dados: { id, site_id: 'MLB', tags: ['normal'], status: { site_status: 'active' }, ...extra }
+});
+const respostaOauthReal = (extra = {}) => ({
+  status: 200,
+  dados: {
+    access_token: TOKEN_MOT_REAL,
+    refresh_token: 'TG-refresh-real-1',
+    expires_in: 21600,
+    user_id: 9002002,
+    live_mode: true,
+    ...extra
+  }
+});
+
+function montarProducao({ firestore = criarFirestore(cenario()), bancoOauth = new DatabaseSync(':memory:'), configOauth = {}, configPag = {} } = {}) {
+  return montar({
+    firestore,
+    bancoOauth,
+    configOauth: {
+      ambiente: 'PRODUCAO',
+      clientId: '9999000011112222',
+      clientSecret: 'secret-producao-real',
+      marketplaceProducaoId: '9001001',
+      motoristasTeste: [],
+      marketplacesTeste: [],
+      ...configOauth
+    },
+    configPag: {
+      ambiente: 'PRODUCAO',
+      clientId: '9999000011112222',
+      marketplaceProducaoId: '9001001',
+      splitAtivo: true,
+      metodoSplit: 'PIX',
+      tarifaBp: 99,
+      urlCheckoutSplit: 'init_point',
+      restringirPix: true,
+      reembolsosAtivos: true,
+      testeCompradores: [],
+      testeVendedores: [],
+      testeMarketplaces: [],
+      compradoresSplit: new Map(),
+      ...configPag
+    }
+  });
+}
+
+async function vincularReal(ctx, {
+  tokenOauth = respostaOauthReal(),
+  perfilMkt = respostaPerfilReal(9001001),
+  perfilMot = respostaPerfilReal(9002002),
+  uid = 'mot1'
+} = {}) {
+  ctx.fila.push(respostaClientCredsReal(), perfilMkt);
+  const url = new URL(await ctx.oauth.iniciar(uid));
+  ctx.fila.push(respostaClientCredsReal(), perfilMkt, tokenOauth, perfilMot);
+  return ctx.oauth.concluir('codigo-real-1', url.searchParams.get('state'));
+}
+
+test('producao oauth: vincula motorista real brasileiro, isola de contas de teste e bloqueia test_user ou configuracao contaminada', async () => {
+  const bancoOauth = new DatabaseSync(':memory:');
+  try {
+    // Vínculo prévio em CONTAS_FICTICIAS no mesmo SQLite não é aceito em PRODUCAO.
+    const demo = montarFicticio({ bancoOauth });
+    await vincularFicticio(demo);
+    assert.equal(await demo.oauth.vinculado('mot1'), true);
+
+    const prod = montarProducao({ bancoOauth });
+    assert.equal(await prod.oauth.vinculado('mot1'), false);
+    assert.equal(await prod.oauth.obterContaMotorista('mot1'), null);
+
+    // Vínculo real envia authorization_code sem test_token e grava modo_teste='PRODUCAO'.
+    await vincularReal(prod);
+    const troca = prod.chamadas.find(c => c.corpo?.grant_type === 'authorization_code');
+    assert.equal(troca.corpo.test_token, undefined);
+    assert.equal(await prod.oauth.vinculado('mot1'), true);
+    const conta = await prod.oauth.obterContaMotorista('mot1');
+    assert.equal(conta.modoTeste, 'PRODUCAO');
+    assert.equal(conta.collectorId, '9002002');
+    assert.equal(conta.marketplaceId, '9001001');
+
+    // Bloqueia motorista test_user em PRODUCAO.
+    const comMotTeste = montarProducao();
+    await assert.rejects(
+      () => vincularReal(comMotTeste, { perfilMot: respostaPerfilTeste(9002002) }),
+      erro => erro.codigo === 'conta_ficticia_bloqueada' && erro.status === 403
+    );
+
+    // Bloqueia Marketplace test_user em PRODUCAO.
+    const comMktTeste = montarProducao();
+    comMktTeste.fila.push(respostaClientCredsReal(), respostaPerfilTeste(9001001));
+    await assert.rejects(
+      () => comMktTeste.oauth.iniciar('mot1'),
+      erro => erro.codigo === 'conta_ficticia_bloqueada' && erro.status === 403
+    );
+
+    // Bloqueia token TEST- / live_mode=false em PRODUCAO.
+    const comTokenSandbox = montarProducao();
+    await assert.rejects(
+      () => vincularReal(comTokenSandbox, { tokenOauth: respostaOauthReal({ access_token: 'TEST-nao-permitido', live_mode: false }) }),
+      erro => erro.codigo === 'conta_ficticia_bloqueada' && erro.status === 403
+    );
+
+    // Bloqueia configuração de produção contaminada com IDs de teste.
+    const contaminado = montarProducao({ configOauth: { motoristasTeste: ['3796774566'] } });
+    await assert.rejects(
+      () => contaminado.oauth.iniciar('mot1'),
+      erro => erro.codigo === 'oauth_nao_configurado' && erro.status === 503
+    );
+  } finally { bancoOauth.close(); }
+});
+
+test('producao split Pix: checkout init_point, webhook reconcilia Pix real, reembolso automatico envia X-Render-In-Process-Refunds e confirma apos in_process', async () => {
+  const docs = cenario();
+  docs['caronas/carona1'].valor = 20; // R$ 20,00 base -> taxa 5,00 -> total 25,00 -> tarifa Pix 0,99% = ceil(24,75) = 25c -> mkt 4,75
+  const ctx = montarProducao({ firestore: criarFirestore(docs) });
+  await vincularReal(ctx);
+  ctx.fila.length = 0;
+  ctx.chamadas.length = 0;
+
+  const pref = respostaPreferenciaSplit({
+    collector_id: 9002002,
+    client_id: '9999000011112222',
+    marketplace_fee: 4.75
+  });
+  ctx.fila.push(
+    respostaClientCredsReal(),
+    respostaPerfilReal(9001001),
+    respostaPerfilReal(9002002),
+    pref
+  );
+
+  const base = await iniciar(ctx.servidor);
+  try {
+    const r = await preferencia(base);
+    assert.equal(r.status, 201);
+    const corpo = await r.json();
+    assert.equal(corpo.modoCheckout, 'PRODUCAO_COM_SPLIT');
+    assert.equal(corpo.checkoutUrl, pref.dados.init_point);
+
+    const enviada = ctx.chamadas.find(c => c.url.endsWith('/checkout/preferences'));
+    assert.equal(enviada.headers.Authorization, `Bearer ${TOKEN_MOT_REAL}`);
+    assert.equal(enviada.corpo.items[0].title, 'Carona Hitchhike');
+    assert.equal(enviada.corpo.marketplace_fee, 4.75);
+    assert.equal(enviada.corpo.payment_methods.default_payment_method_id, 'pix');
+    assert.ok(enviada.corpo.payment_methods.excluded_payment_types.some(t => t.id === 'credit_card'));
+    assert.equal(enviada.corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook?source_news=webhooks&pid=auto1');
+
+    const pagCriado = ctx.store.docs.get('pagamentos/auto1');
+    assert.equal(pagCriado.ambiente, 'PRODUCAO');
+    assert.equal(pagCriado.splitModoTeste, 'PRODUCAO');
+    assert.equal(pagCriado.splitMetodo, 'PIX');
+    assert.equal(pagCriado.mpPayerId, null);
+
+    // Webhook reconcilia Pix real (live_mode=true, payment_method_id='pix', comprador real qualquer distinto do motorista/marketplace).
+    const mpPixReal = pagamentoMp({
+      live_mode: true,
+      collector_id: 9002002,
+      payer: { id: 9003003, email: 'passageiro.real@senacsp.edu.br' },
+      transaction_amount: 25,
+      payment_method_id: 'pix',
+      payment_type_id: 'bank_transfer',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.25 },
+        { type: 'application_fee', amount: 4.75 }
+      ],
+      transaction_details: { net_received_amount: 20 }
+    });
+    ctx.fila.push({ status: 200, dados: mpPixReal });
+    assert.equal((await webhook(base, '987654321')).status, 200);
+    const aprovado = ctx.store.docs.get('pagamentos/auto1');
+    assert.equal(aprovado.status, 'APROVADO');
+    assert.equal(aprovado.reconciliacao, 'CONFERIDA');
+    assert.equal(aprovado.divergenciaFinanceira, false);
+    assert.equal(aprovado.liquidoMotoristaCentavos, 2000);
+    assert.equal(aprovado.comissaoRealCentavos, 475);
+
+    // Cancelamento da carona dispara reembolso automático com X-Render-In-Process-Refunds: true.
+    // 1a varredura: contingência Pix retorna 201 in_process -> REEMBOLSO_EM_PROCESSAMENTO.
+    const carona = ctx.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(aprovado, agendarReembolso(aprovado, carona, new Date(ctx.relogio.t)));
+    const refundEmProc = { id: 778899, payment_id: 987654321, amount: 25, status: 'in_process' };
+    ctx.fila.push(
+      { status: 200, dados: mpPixReal },
+      respostaPerfilReal(9002002),
+      { status: 200, dados: [] },
+      { status: 201, dados: refundEmProc },
+      { status: 200, dados: [refundEmProc] }
+    );
+    await ctx.tratar.varrerReembolsos();
+    const postRefund = ctx.chamadas.find(c => c.metodo === 'POST' && c.url.endsWith('/v1/payments/987654321/refunds'));
+    assert.ok(postRefund);
+    assert.equal(postRefund.headers.Authorization, `Bearer ${TOKEN_MOT_REAL}`);
+    assert.equal(postRefund.headers['X-Render-In-Process-Refunds'], 'true');
+    assert.ok(postRefund.headers['X-Idempotency-Key']);
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSO_EM_PROCESSAMENTO');
+
+    // 2a varredura (após 2 min): GET /refunds confirma approved -> REEMBOLSADO sem reenviar POST.
+    ctx.relogio.t += 3 * 60_000;
+    const refundAprovado = { id: 778899, payment_id: 987654321, amount: 25, status: 'approved' };
+    ctx.fila.push(
+      { status: 200, dados: { ...mpPixReal, status: 'refunded' } },
+      respostaPerfilReal(9002002),
+      { status: 200, dados: [refundAprovado] }
+    );
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(ctx.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds')).length, 1);
+    const final = ctx.store.docs.get('pagamentos/auto1').reembolso;
+    assert.equal(final.status, 'REEMBOLSADO');
+    assert.equal(final.operacaoId, '778899');
+    assert.equal(final.valorDevolvidoCentavos, 2500);
+  } finally { await encerrar(ctx.servidor); }
+});
+
+test('producao split Pix: bloqueia meio nao-Pix, comprador @testuser.com, configuracao com IDs de teste e isolamento cruzado', async () => {
+  // 1. Bloqueia criação em PRODUCAO com qualquer configuração de teste presente ou meio diferente de PIX.
+  for (const cfgInvalida of [
+    { testeCompradores: ['3797087942'] },
+    { testeVendedores: ['3797087920'] },
+    { testeMarketplaces: ['3887138532'] },
+    { compradoresSplit: new Map([['pass1', '3797087942']]) },
+    { metodoSplit: 'SALDO', tarifaSaldoBp: 500 },
+    { urlCheckoutSplit: 'sandbox_init_point' },
+    { splitAtivo: false }
+  ]) {
+    const ctx = montarProducao({ configPag: cfgInvalida });
+    const base = await iniciar(ctx.servidor);
+    try {
+      assert.equal((await preferencia(base)).status, 503);
+      assert.equal(ctx.chamadas.length, 0);
+    } finally { await encerrar(ctx.servidor); }
+  }
+
+  // 2. Pagamento com account_money (não-Pix) ou comprador @testuser.com em PRODUCAO vira DIVERGENTE.
+  for (const extraMp of [
+    { payment_method_id: 'account_money', payment_type_id: 'account_money' },
+    { payer: { id: 9003003, email: 'test_user_123@testuser.com' } },
+    { live_mode: false },
+    { payer: { id: 9001001, email: 'mkt@real.com' } } // comprador igual ao Marketplace
+  ]) {
+    const ctx = montarProducao();
+    await vincularReal(ctx);
+    ctx.fila.length = 0;
+    ctx.fila.push(
+      respostaClientCredsReal(),
+      respostaPerfilReal(9001001),
+      respostaPerfilReal(9002002),
+      respostaPreferenciaSplit({ collector_id: 9002002, client_id: '9999000011112222', marketplace_fee: 4.75 })
+    );
+    const base = await iniciar(ctx.servidor);
+    try {
+      assert.equal((await preferencia(base)).status, 201);
+      ctx.fila.push({
+        status: 200,
+        dados: pagamentoMp({
+          live_mode: true,
+          collector_id: 9002002,
+          payer: { id: 9003003, email: 'ok@real.com' },
+          transaction_amount: 25,
+          payment_method_id: 'pix',
+          fee_details: [{ type: 'mercadopago_fee', amount: 0.25 }, { type: 'application_fee', amount: 4.75 }],
+          transaction_details: { net_received_amount: 20 },
+          ...extraMp
+        })
+      });
+      await webhook(base, '987654321');
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'DIVERGENTE');
+    } finally { await encerrar(ctx.servidor); }
+  }
+});

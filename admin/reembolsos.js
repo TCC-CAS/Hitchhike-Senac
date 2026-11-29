@@ -100,13 +100,21 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     operacao(FALHOU, resultado, null, { intervencao: true, podeTentar, ...dados });
 
   async function executar(db, id, p, token, modo, preparar) {
-    if (p.ambiente !== 'TESTE' || (p.split === true && p.splitPreferenciaConfirmada !== true)) {
+    const c = config();
+    const ambienteAtivo = (c.ambiente || 'TESTE').trim().toUpperCase();
+    const producao = p.ambiente === 'PRODUCAO';
+    if (!['TESTE', 'PRODUCAO'].includes(p.ambiente) || p.ambiente !== ambienteAtivo
+      || (p.split === true && p.splitPreferenciaConfirmada !== true)
+      || (producao && (p.split !== true || p.splitModoTeste !== 'PRODUCAO' || p.splitMetodo !== 'PIX'))) {
       return falha('AMBIENTE_OU_SPLIT_NAO_AUTORIZADO');
     }
     const mpId = idMp(p.mpPaymentId);
-    const c = config();
-    if (!token || !c.testeCompradores?.length || (p.split !== true && !c.testeVendedores?.length)) {
+    if (!token) return falha(producao ? 'CREDENCIAL_MOTORISTA_INDISPONIVEL' : 'CONFIGURE_CONTAS_DE_TESTE', true);
+    if (!producao && (!c.testeCompradores?.length || (p.split !== true && !c.testeVendedores?.length))) {
       return falha('CONFIGURE_CONTAS_DE_TESTE', true);
+    }
+    if (producao && (c.testeCompradores?.length || c.testeVendedores?.length || c.testeMarketplaces?.length || c.compradoresSplit?.size)) {
+      return falha('AMBIENTE_OU_SPLIT_NAO_AUTORIZADO');
     }
     if (c.reembolsoPagamentoIds?.length && mpId && !c.reembolsoPagamentoIds.includes(mpId)) {
       return operacao(PENDENTE, 'FORA_DA_LISTA_DE_OPERACOES', 10 * MINUTO);
@@ -132,14 +140,19 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     const titular = await mercadoPago('/users/me', { token });
     if (!titular.ok) return esperaApi();
     if (idMp(titular.dados?.id) !== idMp(mp.collector_id)) return falha('RECEBEDOR_NAO_VALIDADO');
+    if (producao && (titular.dados?.site_id !== 'MLB'
+      || (Array.isArray(titular.dados?.tags) && titular.dados.tags.includes('test_user')))) {
+      return falha('RECEBEDOR_NAO_VALIDADO');
+    }
     if (p.splitModoTeste === 'CONTAS_FICTICIAS' && (titular.dados?.site_id !== 'MLB'
       || !Array.isArray(titular.dados?.tags) || !titular.dados.tags.includes('test_user'))) {
       return falha('RECEBEDOR_NAO_VALIDADO');
     }
 
     const rotaReembolso = `${rota}/refunds`;
+    const cabecalhosPix = p.splitMetodo === 'PIX' ? { 'X-Render-In-Process-Refunds': 'true' } : {};
     const ler = async () => {
-      const lista = await mercadoPago(rotaReembolso, { token });
+      const lista = await mercadoPago(rotaReembolso, { token, headers: cabecalhosPix });
       return lista.ok ? verificarDevolucoes(lista.dados, mpId, idMp) : null;
     };
     const total = p.totalCentavos;
@@ -180,7 +193,7 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     const chave = await preparar(saldo, mpId);
     if (!chave) return esperaApi();
     const resposta = await mercadoPago(rotaReembolso, {
-      method: 'POST', token, chaveIdempotencia: chave, body: antes.total ? { amount: saldo / 100 } : {}
+      method: 'POST', token, chaveIdempotencia: chave, headers: cabecalhosPix, body: antes.total ? { amount: saldo / 100 } : {}
     });
     const refundId = idMp(resposta.dados?.id);
     const idConfere = refundId && idMp(resposta.dados?.payment_id) === mpId;
