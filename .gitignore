@@ -30,5 +30,9 @@ local.properties
 # Kotlin cache
 /.kotlin/
 
+# Artefatos locais de entrega, backups e logs de validação
+/entrega/
+/data/
+
 # Kotlin cache
 /.kotlin/

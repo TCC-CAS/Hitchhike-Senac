@@ -2032,6 +2032,28 @@ test('producao split Pix: checkout init_point, webhook reconcilia Pix real, reem
   } finally { await encerrar(ctx.servidor); }
 });
 
+test('produção bloqueada impede criação e retomada antes de consultar o provedor ou alterar registros', async () => {
+  for (const comPreferencia of [false, true]) {
+    const docs = cenario();
+    if (comPreferencia) docs['pagamentos/auto1'] = {
+      id: 'auto1', ambiente: 'PRODUCAO', status: 'PREFERENCIA_CRIADA',
+      caronaId: 'carona1', solicitacaoId: 'carona1_pass1', passageiroUid: 'pass1',
+      motoristaUid: 'mot1', mpPreferenceId: 'pref-existente', split: true,
+      checkoutVenceEm: new Date(T0 + 600_000)
+    };
+    const ctx = montarProducao({ firestore: criarFirestore(docs), configPag: { splitAtivo: false } });
+    const antes = structuredClone([...ctx.store.docs]);
+    const base = await iniciar(ctx.servidor);
+    try {
+      const resposta = await preferencia(base);
+      assert.equal(resposta.status, 503);
+      assert.match((await resposta.json()).error, /cobranças reais estão bloqueadas/);
+      assert.equal(ctx.chamadas.length, 0);
+      assert.deepEqual([...ctx.store.docs], antes);
+    } finally { await encerrar(ctx.servidor); }
+  }
+});
+
 test('producao split Pix: bloqueia meio nao-Pix, comprador @testuser.com, configuracao com IDs de teste e isolamento cruzado', async () => {
   // 1. Bloqueia criação em PRODUCAO com qualquer configuração de teste presente ou meio diferente de PIX.
   for (const cfgInvalida of [

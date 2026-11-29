@@ -94,6 +94,7 @@ function verificarDevolucoes(dados, mpId, idMp) {
 }
 
 export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, idMp, validarPagamento, reconciliarExistente, tokenDoSplit }) {
+  const pertenceAoAmbiente = (p, c) => p?.ambiente === (c.ambiente || 'TESTE').trim().toUpperCase();
   const operacao = (status, ultimoResultado, espera = null, dados = {}) => ({ status, ultimoResultado, espera, dados });
   const esperaApi = () => operacao(PROCESSANDO, 'API_INDISPONIVEL', 2 * MINUTO);
   const falha = (resultado, podeTentar = false, dados = {}) =>
@@ -222,6 +223,8 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     const lease = randomUUID();
     const reserva = await db.runTransaction(async tx => {
       const p = (await tx.get(ref)).data();
+      // Antes de reservar a fila ou gravar auditoria, preserve registros de outro ambiente.
+      if (!pertenceAoAmbiente(p, cfg)) return null;
       if (!p?.reembolso || p.reembolso.status === CONCLUIDO || !ID.test(p.caronaId || '')) return null;
       const carona = (await tx.get(db.collection('caronas').doc(p.caronaId))).data();
       const r = p.reembolso;
@@ -303,10 +306,12 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
       fila = { docs: grupos.flatMap(grupo => grupo.docs) };
       // Também identifica um pagamento indicado cujo encerramento ocorreu antes da publicação deste fluxo.
       for (const doc of fila.docs) {
+        if (!pertenceAoAmbiente(doc.data(), c)) continue;
         if (doc.data().reembolso) continue;
         await db.runTransaction(async tx => {
           const ref = pagamentos.doc(doc.id);
           const p = (await tx.get(ref)).data();
+          if (!pertenceAoAmbiente(p, c)) return;
           if (!p || p.status !== 'APROVADO' || !ID.test(p.caronaId || '')) return;
           const carona = (await tx.get(db.collection('caronas').doc(p.caronaId))).data();
           if (!carona || millis(carona.iniciadaEm) !== null) return;

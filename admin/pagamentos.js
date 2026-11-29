@@ -632,7 +632,12 @@ export function criarTratadorPagamentos(deps = {}) {
   }
 
   async function criarPreferencia(req, res) {
-    const config = configuracao({ exigirToken: !d.config().splitAtivo });
+    const config = configuracao();
+    // O bloqueio de produção também deve impedir a retomada de checkouts já existentes.
+    if ((config.ambiente || 'TESTE').trim().toUpperCase() === 'PRODUCAO' && config.splitAtivo !== true) {
+      falhar(503, 'Novas cobranças reais estão bloqueadas até a conclusão do isolamento financeiro.');
+    }
+    if (!config.splitAtivo && !config.accessToken) falhar(503, 'Pagamentos de teste não configurados.');
     if (!req.headers['content-type']?.startsWith('application/json')) falhar(415, 'Use application/json.');
     const corpo = await lerJson(req);
     const caronaId = corpo?.caronaId;
@@ -697,7 +702,6 @@ export function criarTratadorPagamentos(deps = {}) {
     if (!['TESTE', 'PRODUCAO'].includes(ambiente)) falhar(503, 'Configure um ambiente Mercado Pago válido (TESTE ou PRODUCAO).');
     const emProducao = ambiente === 'PRODUCAO';
     if (emProducao) {
-      if (!config.splitAtivo) falhar(503, 'A operação em produção exige split 1:1 habilitado.');
       if (config.testeCompradores?.length || config.testeVendedores?.length || config.testeMarketplaces?.length
         || config.compradoresSplit?.size || config.meioDemonstracao) {
         falhar(503, 'A configuração de produção não permite contas ou modos de teste.');

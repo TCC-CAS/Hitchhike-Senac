@@ -2,6 +2,8 @@ data/
 .env
 node_modules/
 *.log
+public/downloads/*.apk
+public/downloads/producao.json
 firebase-service-account.json
 *firebase-adminsdk*.json
 serviceAccount*.json

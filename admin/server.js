@@ -6,6 +6,7 @@ import { db, audit } from './db.js';
 import { lerCnh, lerCnhBuffer } from './ocr.js';
 import { salvarConferencia, listarCnh, iniciarControleCnh } from './cnhFirebase.js';
 import { tratarPagamentos } from './pagamentos.js';
+import { tratarDistribuicaoApk } from './distribuicaoApk.js';
 import { tratarCnhMotorista } from './cnhMotoristaApi.js';
 import { tratarCaronas, servicoCaronas } from './caronasApi.js';
 import { criarServicoDenuncias } from './denuncias.js';
@@ -31,6 +32,7 @@ export const server=http.createServer(async(req,res)=>{
  try{
  const url=new URL(req.url,'http://localhost');const path=url.pathname;
   if(req.method==='GET'&&path==='/healthz'){db.prepare('SELECT 1').get();json(res,200,{ok:true});return;}
+  if(await tratarDistribuicaoApk(req,res,url))return;
   /* Pagamentos de teste: autenticação Firebase ou assinatura do webhook, tratadas no módulo (sem cookie administrativo). */
   if((path.startsWith('/api/pagamentos/')||path.startsWith('/api/mercadopago/'))&&await tratarPagamentos(req,res,url))return;
   /* CNH enviada pelo motorista (app Android): autenticação por Firebase ID Token tratada no módulo; sem cookie administrativo. */
