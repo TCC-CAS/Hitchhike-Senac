@@ -14,7 +14,7 @@ const tempSplit = mkdtempSync(join(tmpdir(), 'hitchhike-split-'));
 process.env.DB_PATH = join(tempSplit, 'test.sqlite');
 delete process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 
-const { calcularSplit, conferirRepasse, lerTarifaEstimadaBp } = await import('../split.js');
+const { calcularSplit, conferirRepasse, lerTarifaEstimadaBp, sobraArredondamentoTarifa } = await import('../split.js');
 const { cifrar, decifrar, lerChaveCifra, criarOauthMercadoPago, contaOAuthTesteVerificada, contaOAuthFicticiaVerificada } = await import('../mercadopagoOauth.js');
 const { criarTratadorPagamentos } = await import('../pagamentos.js');
 const { agendarReembolso } = await import('../reembolsos.js');
@@ -1497,4 +1497,230 @@ test('split contas fictícias: bloqueia método não SALDO, sandbox_init_point, 
     await webhook(base, '987654321');
     assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'DIVERGENTE');
   } finally { await encerrar(ctx.servidor); }
+});
+
+
+test('sobraArredondamentoTarifa: aceita exclusivamente +1 centavo de arredondamento da tarifa a favor do motorista', () => {
+  const esperadoR10 = {
+    baseCentavos: 1000,
+    totalCentavos: 1250,
+    marketplaceFeeCentavos: 187,
+    tarifaEstimadaCentavos: 63,
+    tarifaEstimadaBp: 500
+  };
+  const repasseR10 = {
+    situacao: 'DIVERGENTE',
+    tarifaRealCentavos: 62,
+    comissaoRealCentavos: 187,
+    liquidoMotoristaCentavos: 1001,
+    diferencaMotoristaCentavos: 1
+  };
+  assert.equal(sobraArredondamentoTarifa(repasseR10, esperadoR10), true);
+  // Tarifa exata sem fração (R$ 20,00 -> total 2500 * 5% = 125,00 exato) não permite sobra de +1 centavo.
+  assert.equal(sobraArredondamentoTarifa({
+    tarifaRealCentavos: 124, comissaoRealCentavos: 375, liquidoMotoristaCentavos: 2001, diferencaMotoristaCentavos: 1
+  }, {
+    baseCentavos: 2000, totalCentavos: 2500, marketplaceFeeCentavos: 375, tarifaEstimadaCentavos: 125, tarifaEstimadaBp: 500
+  }), false);
+  // Prejuízo ao motorista (-1 centavo), diferença de +2 centavos, comissão alterada ou soma quebrada são rejeitados.
+  assert.equal(sobraArredondamentoTarifa({ ...repasseR10, tarifaRealCentavos: 64, liquidoMotoristaCentavos: 999, diferencaMotoristaCentavos: -1 }, esperadoR10), false);
+  assert.equal(sobraArredondamentoTarifa({ ...repasseR10, tarifaRealCentavos: 61, liquidoMotoristaCentavos: 1002, diferencaMotoristaCentavos: 2 }, esperadoR10), false);
+  assert.equal(sobraArredondamentoTarifa({ ...repasseR10, comissaoRealCentavos: 186, tarifaRealCentavos: 63 }, esperadoR10), false);
+  assert.equal(sobraArredondamentoTarifa({ ...repasseR10, tarifaRealCentavos: 61 }, esperadoR10), false);
+});
+
+test('split contas fictícias: R$ 10,00 com sobra de +1 centavo da tarifa aprova, registra auditoria e reembolsa de forma idempotente; conta errada, falta ao motorista e duplicidade seguem bloqueados', async () => {
+  // 1) Fluxo válido (R$ 10,00 -> total R$ 12,50; tarifa MP 0,62; comissão 1,87; motorista 10,01) -> aprova e reembolsa automaticamente.
+  const docs = cenario();
+  docs['caronas/carona1'].valor = 10;
+  const ctx = montarFicticio({ firestore: criarFirestore(docs), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctx);
+  ctx.fila.length = 0;
+  ctx.chamadas.length = 0;
+  ctx.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  let base = await iniciar(ctx.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    const mpArredondado = pagamentoMp({
+      live_mode: true,
+      collector_id: 3796774566,
+      payer: { id: 3797087942 },
+      transaction_amount: 12.5,
+      payment_method_id: 'account_money',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.62 },
+        { type: 'application_fee', amount: 1.87 }
+      ],
+      transaction_details: { net_received_amount: 10.01 }
+    });
+    ctx.fila.push({ status: 200, dados: mpArredondado });
+    assert.equal((await webhook(base, '987654321')).status, 200);
+    const p = ctx.store.docs.get('pagamentos/auto1');
+    assert.equal(p.status, 'APROVADO');
+    assert.equal(p.reconciliacao, 'CONFERIDA');
+    assert.equal(p.divergenciaFinanceira, false);
+    assert.equal(p.sobraArredondamentoTarifa, true);
+    assert.equal(p.diferencaMotoristaCentavos, 1);
+    assert.equal(p.tarifaRealCentavos, 62);
+    assert.equal(p.comissaoRealCentavos, 187);
+    assert.equal(p.liquidoMotoristaCentavos, 1001);
+
+    // Cancelamento da carona agenda e executa reembolso integral (R$ 12,50) de forma idempotente.
+    const carona = ctx.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(p, agendarReembolso(p, carona, new Date(ctx.relogio.t)));
+    const refund = { id: 9901, payment_id: 987654321, amount: 12.5, status: 'approved' };
+    ctx.fila.push(
+      { status: 200, dados: mpArredondado },
+      respostaPerfilTeste(3796774566),
+      { status: 200, dados: [] },
+      { status: 201, dados: refund },
+      { status: 200, dados: [refund] }
+    );
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSADO');
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.valorDevolvidoCentavos, 1250);
+    // Segunda varredura é idempotente e não gera novo POST /refunds.
+    await ctx.tratar.varrerReembolsos();
+    const postsReembolso = ctx.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds'));
+    assert.equal(postsReembolso.length, 1);
+    assert.deepEqual(postsReembolso[0].corpo, {});
+  } finally { await encerrar(ctx.servidor); }
+
+  // 2) Pagamento feito pela conta Marketplace (3887138532) em vez do comprador (3797087942) permanece DIVERGENTE e bloqueia reembolso.
+  const docsErrado = cenario();
+  docsErrado['caronas/carona1'].valor = 10;
+  const ctxErrado = montarFicticio({ firestore: criarFirestore(docsErrado), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctxErrado);
+  ctxErrado.fila.length = 0;
+  ctxErrado.chamadas.length = 0;
+  ctxErrado.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  base = await iniciar(ctxErrado.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    const mpContaMarketplace = pagamentoMp({
+      live_mode: true,
+      collector_id: 3796774566,
+      payer: { id: 3887138532 },
+      transaction_amount: 12.5,
+      payment_method_id: 'account_money',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.62 },
+        { type: 'application_fee', amount: 1.87 }
+      ],
+      transaction_details: { net_received_amount: 10.01 }
+    });
+    ctxErrado.fila.push({ status: 200, dados: mpContaMarketplace });
+    await webhook(base, '987654321');
+    const pErrado = ctxErrado.store.docs.get('pagamentos/auto1');
+    assert.equal(pErrado.status, 'DIVERGENTE');
+    const carona = ctxErrado.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(pErrado, agendarReembolso(pErrado, carona, new Date(ctxErrado.relogio.t)));
+    ctxErrado.fila.push({ status: 200, dados: mpContaMarketplace });
+    await ctxErrado.tratar.varrerReembolsos();
+    assert.equal(ctxErrado.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSO_FALHOU');
+    assert.equal(ctxErrado.store.docs.get('pagamentos/auto1').reembolso.ultimoResultado, 'DIVERGENCIA_FINANCEIRA');
+    assert.equal(ctxErrado.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds')).length, 0);
+  } finally { await encerrar(ctxErrado.servidor); }
+
+  // 3) Motorista recebendo menos que o valor-base (-1 centavo) continua divergente e bloqueia reembolso.
+  const docsMenor = cenario();
+  docsMenor['caronas/carona1'].valor = 10;
+  const ctxMenor = montarFicticio({ firestore: criarFirestore(docsMenor), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctxMenor);
+  ctxMenor.fila.length = 0;
+  ctxMenor.chamadas.length = 0;
+  ctxMenor.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  base = await iniciar(ctxMenor.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    ctxMenor.fila.push({
+      status: 200,
+      dados: pagamentoMp({
+        live_mode: true,
+        collector_id: 3796774566,
+        payer: { id: 3797087942 },
+        transaction_amount: 12.5,
+        payment_method_id: 'account_money',
+        fee_details: [
+          { type: 'mercadopago_fee', amount: 0.64 },
+          { type: 'application_fee', amount: 1.87 }
+        ],
+        transaction_details: { net_received_amount: 9.99 }
+      })
+    });
+    await webhook(base, '987654321');
+    const pMenor = ctxMenor.store.docs.get('pagamentos/auto1');
+    assert.equal(pMenor.status, 'APROVADO');
+    assert.equal(pMenor.reconciliacao, 'DIVERGENTE');
+    assert.equal(pMenor.divergenciaFinanceira, true);
+    assert.equal(pMenor.sobraArredondamentoTarifa, false);
+    const carona = ctxMenor.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(pMenor, agendarReembolso(pMenor, carona, new Date(ctxMenor.relogio.t)));
+    await ctxMenor.tratar.varrerReembolsos();
+    assert.equal(ctxMenor.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSO_FALHOU');
+    assert.equal(ctxMenor.store.docs.get('pagamentos/auto1').reembolso.ultimoResultado, 'DIVERGENCIA_FINANCEIRA');
+    assert.equal(ctxMenor.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds')).length, 0);
+  } finally { await encerrar(ctxMenor.servidor); }
+
+  // 4) Segundo pagamento aprovado na mesma referência sinaliza duplicidade e bloqueia reembolso automático.
+  const docsDup = cenario();
+  docsDup['caronas/carona1'].valor = 10;
+  const ctxDup = montarFicticio({ firestore: criarFirestore(docsDup), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctxDup);
+  ctxDup.fila.length = 0;
+  ctxDup.chamadas.length = 0;
+  ctxDup.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  base = await iniciar(ctxDup.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    const mpBase = pagamentoMp({
+      live_mode: true,
+      collector_id: 3796774566,
+      payer: { id: 3797087942 },
+      transaction_amount: 12.5,
+      payment_method_id: 'account_money',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.62 },
+        { type: 'application_fee', amount: 1.87 }
+      ],
+      transaction_details: { net_received_amount: 10.01 }
+    });
+    ctxDup.fila.push({ status: 200, dados: mpBase });
+    await webhook(base, '987654321');
+    ctxDup.fila.push({ status: 200, dados: { ...mpBase, id: 987654322 } });
+    await webhook(base, '987654322');
+    const pDup = ctxDup.store.docs.get('pagamentos/auto1');
+    assert.equal(pDup.mpPagamentoDuplicadoId, '987654322');
+    assert.equal(pDup.divergenciaFinanceira, true);
+    const carona = ctxDup.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(pDup, agendarReembolso(pDup, carona, new Date(ctxDup.relogio.t)));
+    await ctxDup.tratar.varrerReembolsos();
+    assert.equal(ctxDup.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSO_FALHOU');
+    assert.equal(ctxDup.store.docs.get('pagamentos/auto1').reembolso.ultimoResultado, 'DIVERGENCIA_FINANCEIRA');
+    assert.equal(ctxDup.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds')).length, 0);
+  } finally { await encerrar(ctxDup.servidor); }
 });

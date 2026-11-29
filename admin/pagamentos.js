@@ -6,7 +6,7 @@ import { getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { FieldPath } from 'firebase-admin/firestore';
 import { obterFirestore } from './firebaseMotoristas.js';
-import { calcularSplit, conferirRepasse, lerTarifaEstimadaBp, meiosDoSplit, meioSplitConfere } from './split.js';
+import { calcularSplit, conferirRepasse, lerTarifaEstimadaBp, meiosDoSplit, meioSplitConfere, sobraArredondamentoTarifa } from './split.js';
 import { criarOauthMercadoPago, contaOAuthTesteVerificada, contaOAuthFicticiaVerificada } from './mercadopagoOauth.js';
 import { caronaAceitaPagamento, caronaPrazoDeInicioEncerrado, millis, pagamentoQueBloqueiaCheckout,
   preferenciaSemCobranca, statusPagamentoExibicao } from './caronasCiclo.js';
@@ -272,13 +272,21 @@ export function criarTratadorPagamentos(deps = {}) {
       const financeiro = () => {
         if (atual.split !== true || mp.status !== 'approved') return {};
         const c = conferirRepasse(mp, atual.valorBaseCentavos, atual.marketplaceFeeCentavos);
+        const sobraArredondamento = c.situacao === 'DIVERGENTE' && sobraArredondamentoTarifa(c, {
+          baseCentavos: atual.valorBaseCentavos,
+          totalCentavos: atual.totalCentavos,
+          marketplaceFeeCentavos: atual.marketplaceFeeCentavos,
+          tarifaEstimadaCentavos: atual.tarifaEstimadaCentavos,
+          tarifaEstimadaBp: atual.tarifaEstimadaBp
+        });
         const campos = {
-          reconciliacao: c.situacao,
+          reconciliacao: sobraArredondamento ? 'CONFERIDA' : c.situacao,
           tarifaRealCentavos: c.tarifaRealCentavos ?? null,
           comissaoRealCentavos: c.comissaoRealCentavos ?? null,
           liquidoMotoristaCentavos: c.liquidoMotoristaCentavos ?? null,
           diferencaMotoristaCentavos: c.diferencaMotoristaCentavos ?? null,
-          divergenciaFinanceira: c.situacao === 'DIVERGENTE'
+          sobraArredondamentoTarifa: sobraArredondamento,
+          divergenciaFinanceira: c.situacao === 'DIVERGENTE' && !sobraArredondamento
         };
         return campos;
       };
