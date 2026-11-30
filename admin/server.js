@@ -6,6 +6,7 @@ import { db, audit } from './db.js';
 import { lerCnh, lerCnhBuffer } from './ocr.js';
 import { salvarConferencia, listarCnh, iniciarControleCnh } from './cnhFirebase.js';
 import { tratarPagamentos } from './pagamentos.js';
+import { tratarDistribuicaoApk } from './distribuicaoApk.js';
 import { tratarCnhMotorista } from './cnhMotoristaApi.js';
 import { tratarCaronas, servicoCaronas } from './caronasApi.js';
 import { criarServicoDenuncias } from './denuncias.js';
@@ -30,6 +31,8 @@ export const server=http.createServer(async(req,res)=>{
  res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
  try{
  const url=new URL(req.url,'http://localhost');const path=url.pathname;
+  if(req.method==='GET'&&path==='/healthz'){db.prepare('SELECT 1').get();json(res,200,{ok:true});return;}
+  if(await tratarDistribuicaoApk(req,res,url))return;
   /* Pagamentos de teste: autenticação Firebase ou assinatura do webhook, tratadas no módulo (sem cookie administrativo). */
   if((path.startsWith('/api/pagamentos/')||path.startsWith('/api/mercadopago/'))&&await tratarPagamentos(req,res,url))return;
   /* CNH enviada pelo motorista (app Android): autenticação por Firebase ID Token tratada no módulo; sem cookie administrativo. */
@@ -81,13 +84,14 @@ export const server=http.createServer(async(req,res)=>{
  if(path==='/api/usuarios'&&req.method==='GET'){json(res,200,await listarUsuarios());return;}
  if(path==='/api/caronas'&&req.method==='GET'){json(res,200,await listarCaronas());return;}
  if(path==='/api/pagamentos-admin'&&req.method==='GET'){json(res,200,{...await listarPagamentos(),reembolsosHabilitados:tratarPagamentos.reembolsosHabilitados()});return;}
- const reembolsoMatch=path.match(/^\/api\/pagamentos-admin\/([A-Za-z0-9_-]{1,128})\/reembolso\/tentar$/);
+ const reembolsoMatch=path.match(/^\/api\/pagamentos-admin\/([A-Za-z0-9_-]{1,128})\/reembolso\/(tentar|conferir)$/);
  if(reembolsoMatch&&req.method==='POST'){
   if(!tratarPagamentos.reembolsosHabilitados())fail('A execução de reembolsos de teste está desativada.',409);
   const id=reembolsoMatch[1];
-  audit(admin.email,'nova tentativa de reembolso solicitada',id,'Conferência de segurança no Mercado Pago');
-  const resultado=await tratarPagamentos.tentarReembolso(id,admin.email);
-  if(!resultado)fail('Este reembolso ainda não permite nova tentativa.',409);
+  const conferir=reembolsoMatch[2]==='conferir';
+  audit(admin.email,conferir?'conferência de reembolso solicitada':'nova tentativa de reembolso solicitada',id,'Conferência de segurança no Mercado Pago');
+  const resultado=conferir?await tratarPagamentos.conferirReembolso(id,admin.email):await tratarPagamentos.tentarReembolso(id,admin.email);
+  if(!resultado)fail(conferir?'Atualize o painel. A devolução já foi conferida ou está sendo consultada.':'Este reembolso ainda não permite nova tentativa.',409);
   audit(admin.email,'reembolso de teste consultado',id,resultado.ultimoResultado);
   json(res,200,{reembolso:resultado});return;
  }
@@ -104,7 +108,9 @@ export const server=http.createServer(async(req,res)=>{
  }catch(e){if(!e.status)console.error('Falha no servidor:',e.message);json(res,e.status||500,{error:e.status?e.message:'Erro interno. Tente novamente.'});}
 });
 if(process.argv[1]===fileURLToPath(import.meta.url)){
- avisarConfiguracaoCnh();void garantirPoliticaSenhaServidor();iniciarControleCnh();
+ avisarConfiguracaoCnh();
+ if (process.env.HITCHHIKE_BACKGROUND_ENABLED !== 'false') {
+ void garantirPoliticaSenhaServidor();iniciarControleCnh();
  let varreduraEmCurso=false;
  const varrer=async()=>{
   if(varreduraEmCurso)return;
@@ -119,5 +125,7 @@ if(process.argv[1]===fileURLToPath(import.meta.url)){
   }finally{varreduraEmCurso=false;}
  };
  setTimeout(varrer,5000).unref();setInterval(varrer,60000).unref();
- server.listen(Number(process.env.PORT||3000),'127.0.0.1',()=>console.log(`Hitchhike: http://localhost:${process.env.PORT||3000}`));
+ }
+ const host=process.env.HOST||'127.0.0.1';
+ server.listen(Number(process.env.PORT||3000),host,()=>console.log('Hitchhike: servidor iniciado.'));
 }

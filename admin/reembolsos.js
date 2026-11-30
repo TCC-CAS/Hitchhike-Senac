@@ -6,7 +6,32 @@ const PROCESSANDO = 'REEMBOLSO_EM_PROCESSAMENTO';
 const CONCLUIDO = 'REEMBOLSADO';
 const FALHOU = 'REEMBOLSO_FALHOU';
 const MINUTO = 60_000;
+const AUTORIZACAO_RECUSADA = 'REEMBOLSO_NAO_AUTORIZADO';
+const INTERVALO_CONFERENCIA = 30 * MINUTO;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
+const CODIGO_PROVEDOR = /^[A-Za-z0-9._:-]{1,64}$/;
+
+function codigoProvedorSeguro(valor) {
+  if (typeof valor === 'number' && Number.isSafeInteger(valor)) return String(valor);
+  if (typeof valor !== 'string') return null;
+  const limpo = valor.trim();
+  return CODIGO_PROVEDOR.test(limpo) ? limpo : null;
+}
+
+/** Extrai apenas status HTTP, código de erro e códigos de causa sanitizados da recusa do provedor. */
+export function resumirRecusaProvedor(resposta) {
+  const provedorHttpStatus = Number.isSafeInteger(resposta?.status) ? resposta.status : null;
+  const provedorErroCodigo = codigoProvedorSeguro(resposta?.dados?.error)
+    ?? codigoProvedorSeguro(resposta?.dados?.code);
+  const provedorCausasCodigos = Array.isArray(resposta?.dados?.cause)
+    ? [...new Set(resposta.dados.cause.map(c => codigoProvedorSeguro(c?.code)).filter(Boolean))].slice(0, 5)
+    : [];
+  const detalhe = { provedorHttpStatus, provedorErroCodigo, provedorCausasCodigos };
+  if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(resposta?.requestId)) {
+    detalhe.provedorRequestId = resposta.requestId;
+  }
+  return detalhe;
+}
 
 export function reservaRemovida(pagamento, carona, pedido) {
   return Boolean(carona && pedido?.status === 'CANCELADA' && pedido.statusAnterior === 'ACEITA'
@@ -49,7 +74,8 @@ export function reembolsoPublico(r, administrativo = false) {
     ...dados, operacaoId: r.operacaoId ?? null, operacoesConfirmadas: r.operacoesConfirmadas ?? [],
     agendadoEm: iso(r.agendadoEm), ultimaTentativaEm: iso(r.ultimaTentativaEm), concluidoEm: iso(r.concluidoEm),
     ultimoResultado: r.ultimoResultado ?? null, intervencao: r.intervencao === true,
-    podeTentar: r.status === FALHOU && r.podeTentar === true
+    podeTentar: r.status === FALHOU && r.podeTentar === true && !r.somenteConsulta,
+    somenteConsulta: r.somenteConsulta === true && r.status !== CONCLUIDO
   };
 }
 
@@ -75,19 +101,28 @@ function verificarDevolucoes(dados, mpId, idMp) {
 }
 
 export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, idMp, validarPagamento, reconciliarExistente, tokenDoSplit }) {
+  const pertenceAoAmbiente = (p, c) => p?.ambiente === (c.ambiente || 'TESTE').trim().toUpperCase();
   const operacao = (status, ultimoResultado, espera = null, dados = {}) => ({ status, ultimoResultado, espera, dados });
   const esperaApi = () => operacao(PROCESSANDO, 'API_INDISPONIVEL', 2 * MINUTO);
   const falha = (resultado, podeTentar = false, dados = {}) =>
     operacao(FALHOU, resultado, null, { intervencao: true, podeTentar, ...dados });
 
   async function executar(db, id, p, token, modo, preparar) {
-    if (p.ambiente !== 'TESTE' || (p.split === true && p.splitPreferenciaConfirmada !== true)) {
+    const c = config();
+    const ambienteAtivo = (c.ambiente || 'TESTE').trim().toUpperCase();
+    const producao = p.ambiente === 'PRODUCAO';
+    if (!['TESTE', 'PRODUCAO'].includes(p.ambiente) || p.ambiente !== ambienteAtivo
+      || (p.split === true && p.splitPreferenciaConfirmada !== true)
+      || (producao && (p.split !== true || p.splitModoTeste !== 'PRODUCAO' || p.splitMetodo !== 'PIX'))) {
       return falha('AMBIENTE_OU_SPLIT_NAO_AUTORIZADO');
     }
     const mpId = idMp(p.mpPaymentId);
-    const c = config();
-    if (!token || !c.testeCompradores?.length || (p.split !== true && !c.testeVendedores?.length)) {
+    if (!token) return falha(producao ? 'CREDENCIAL_MOTORISTA_INDISPONIVEL' : 'CONFIGURE_CONTAS_DE_TESTE', true);
+    if (!producao && (!c.testeCompradores?.length || (p.split !== true && !c.testeVendedores?.length))) {
       return falha('CONFIGURE_CONTAS_DE_TESTE', true);
+    }
+    if (producao && (c.testeCompradores?.length || c.testeVendedores?.length || c.testeMarketplaces?.length || c.compradoresSplit?.size)) {
+      return falha('AMBIENTE_OU_SPLIT_NAO_AUTORIZADO');
     }
     if (c.reembolsoPagamentoIds?.length && mpId && !c.reembolsoPagamentoIds.includes(mpId)) {
       return operacao(PENDENTE, 'FORA_DA_LISTA_DE_OPERACOES', 10 * MINUTO);
@@ -113,10 +148,19 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     const titular = await mercadoPago('/users/me', { token });
     if (!titular.ok) return esperaApi();
     if (idMp(titular.dados?.id) !== idMp(mp.collector_id)) return falha('RECEBEDOR_NAO_VALIDADO');
+    if (producao && (titular.dados?.site_id !== 'MLB'
+      || (Array.isArray(titular.dados?.tags) && titular.dados.tags.includes('test_user')))) {
+      return falha('RECEBEDOR_NAO_VALIDADO');
+    }
+    if (p.splitModoTeste === 'CONTAS_FICTICIAS' && (titular.dados?.site_id !== 'MLB'
+      || !Array.isArray(titular.dados?.tags) || !titular.dados.tags.includes('test_user'))) {
+      return falha('RECEBEDOR_NAO_VALIDADO');
+    }
 
     const rotaReembolso = `${rota}/refunds`;
+    const cabecalhosPix = p.splitMetodo === 'PIX' ? { 'X-Render-In-Process-Refunds': 'true' } : {};
     const ler = async () => {
-      const lista = await mercadoPago(rotaReembolso, { token });
+      const lista = await mercadoPago(rotaReembolso, { token, headers: cabecalhosPix });
       return lista.ok ? verificarDevolucoes(lista.dados, mpId, idMp) : null;
     };
     const total = p.totalCentavos;
@@ -148,7 +192,9 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     }
     const conhecido = conferir(antes);
     if (conhecido) return conhecido;
-    if (modo === 'consulta') return operacao(p.reembolso.status, 'VALOR_CONFERIDO', null, { valorDevolvidoCentavos: antes.total });
+    if (modo === 'consulta') return operacao(p.reembolso.status, 'VALOR_CONFERIDO', null, {
+      valorDevolvidoCentavos: antes.total, operacoesConfirmadas: antes.confirmadas.map(r => r.id)
+    });
 
     const saldo = total - antes.total;
     if (p.reembolso.chave && p.reembolso.saldoSolicitadoCentavos !== saldo) {
@@ -157,15 +203,27 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     const chave = await preparar(saldo, mpId);
     if (!chave) return esperaApi();
     const resposta = await mercadoPago(rotaReembolso, {
-      method: 'POST', token, chaveIdempotencia: chave, body: antes.total ? { amount: saldo / 100 } : {}
+      method: 'POST', token, chaveIdempotencia: chave, headers: cabecalhosPix, body: antes.total ? { amount: saldo / 100 } : {}
     });
+    if (p.split === true && p.splitModoTeste === 'CONTAS_FICTICIAS' && [401, 403].includes(resposta.status)) {
+      // Preserve a recusa mesmo quando a próxima leitura do provedor falhar.
+      return falha(AUTORIZACAO_RECUSADA, false, {
+        somenteConsulta: true, valorDevolvidoCentavos: antes.total, operacoesConfirmadas: antes.confirmadas.map(r => r.id),
+        detalheProvedor: resumirRecusaProvedor(resposta)
+      });
+    }
     const refundId = idMp(resposta.dados?.id);
     const idConfere = refundId && idMp(resposta.dados?.payment_id) === mpId;
     const depois = await ler();
     const resultado = conferir(depois, idConfere ? refundId : null);
     if (resultado) return resultado;
     if (resposta.status >= 400 && resposta.status < 500 && ![408, 409, 429].includes(resposta.status)) {
-      return falha('RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO', true, { valorDevolvidoCentavos: depois?.total ?? antes.total });
+      const detalheProvedor = resumirRecusaProvedor(resposta);
+      console.warn('[Reembolso] Recusa do provedor:', { pagamentoId: id, ...detalheProvedor });
+      return falha('RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO', true, {
+        valorDevolvidoCentavos: depois?.total ?? antes.total,
+        detalheProvedor
+      });
     }
     return operacao(PROCESSANDO, 'AGUARDANDO_CONFIRMACAO_DO_PROVEDOR', 2 * MINUTO, {
       operacaoId: idConfere ? refundId : null, valorDevolvidoCentavos: depois?.total ?? antes.total
@@ -181,6 +239,8 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     const lease = randomUUID();
     const reserva = await db.runTransaction(async tx => {
       const p = (await tx.get(ref)).data();
+      // Antes de reservar a fila ou gravar auditoria, preserve registros de outro ambiente.
+      if (!pertenceAoAmbiente(p, cfg)) return null;
       if (!p?.reembolso || p.reembolso.status === CONCLUIDO || !ID.test(p.caronaId || '')) return null;
       const carona = (await tx.get(db.collection('caronas').doc(p.caronaId))).data();
       const r = p.reembolso;
@@ -193,13 +253,23 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
       }
       if (millis(r.reservadoAte) > momento.getTime()) return null;
       if (modo === 'automatico' && (millis(p.reembolsoProximaEm) === null || millis(p.reembolsoProximaEm) > momento.getTime())) return null;
-      if (modo === 'manual' && (r.status !== FALHOU || r.podeTentar !== true)) return null;
+      if (modo === 'manual' && (r.status !== FALHOU || r.podeTentar !== true || r.somenteConsulta)) return null;
+      let somenteConsulta = r.somenteConsulta === true;
+      // Na versão anterior a recusa HTTP ficava somente nas tentativas, inclusive após uma consulta do passageiro.
+      if (!somenteConsulta && p.splitModoTeste === 'CONTAS_FICTICIAS' && r.status === FALHOU
+          && r.ultimoResultado === 'RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO') {
+        const recusas = await tx.get(db.collection(`pagamentos/${id}/tentativas_reembolso`)
+          .where('provedorHttpStatus', 'in', [401, 403]).limit(1));
+        somenteConsulta = recusas.docs.length > 0;
+      }
       const tentativas = r.tentativas + 1;
-      const nova = { ...r, lease, reservadoAte: new Date(momento.getTime() + 3 * MINUTO), tentativas, ultimaTentativaEm: momento };
+      const nova = { ...r, ...(somenteConsulta ? { somenteConsulta: true, podeTentar: false } : {}),
+        lease, reservadoAte: new Date(momento.getTime() + 3 * MINUTO), tentativas, ultimaTentativaEm: momento };
+      const consultar = somenteConsulta || modo === 'consulta' || modo === 'conferir';
       const historico = db.collection(`pagamentos/${id}/tentativas_reembolso`).doc(String(tentativas));
       tx.update(ref, { reembolso: nova });
-      tx.set(historico, { iniciadaEm: momento, modo, autor, resultado: 'INICIADA' });
-      return { p: { ...p, reembolso: nova }, historico };
+      tx.set(historico, { iniciadaEm: momento, modo, autor, somenteConsulta: consultar, resultado: 'INICIADA' });
+      return { p: { ...p, reembolso: nova }, historico, consultar };
     });
     if (!reserva) return null;
     const preparar = (saldo, mpId) => db.runTransaction(async tx => {
@@ -218,31 +288,42 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
       const token = p.split === true
         ? (p.splitPreferenciaConfirmada === true ? await tokenDoSplit(p) : null)
         : cfg.accessToken;
-      resultado = await executar(db, id, p, token, modo, preparar);
+      resultado = await executar(db, id, p, token, reserva.consultar ? 'consulta' : modo, preparar);
     } catch {
       resultado = esperaApi();
     }
     return db.runTransaction(async tx => {
       const p = (await tx.get(ref)).data();
       if (p.reembolso.lease !== lease) return null;
-      if (modo === 'consulta' && reserva.p.reembolso.status === FALHOU && resultado.status !== CONCLUIDO) {
-        resultado = operacao(FALHOU, reserva.p.reembolso.ultimoResultado, null, {
+      if (reserva.consultar && reserva.p.reembolso.status === FALHOU && !p.reembolso.somenteConsulta && resultado.status !== CONCLUIDO) {
+        resultado = operacao(FALHOU, reserva.p.reembolso.ultimoResultado, null, { ...resultado.dados,
           intervencao: true, podeTentar: reserva.p.reembolso.podeTentar === true
         });
       }
+      if ((p.reembolso.somenteConsulta || resultado.dados.somenteConsulta) && resultado.status !== CONCLUIDO) {
+        const emConferencia = resultado.status === PROCESSANDO && resultado.ultimoResultado !== 'VALOR_CONFERIDO';
+        const motivo = resultado.ultimoResultado === 'VALOR_CONFERIDO' ? AUTORIZACAO_RECUSADA : resultado.ultimoResultado;
+        resultado = operacao(emConferencia ? PROCESSANDO : FALHOU, motivo, INTERVALO_CONFERENCIA,
+          { ...resultado.dados, somenteConsulta: true, intervencao: !emConferencia, podeTentar: false });
+      }
       const { status, ultimoResultado, espera, dados } = resultado;
+      const { detalheProvedor, ...dadosReembolso } = dados;
       const atual = agora();
       const alertaTecnico = status === PROCESSANDO && p.reembolso.tentativas >= 10;
       const reembolso = {
-        ...p.reembolso, ...dados, status, ultimoResultado, reservadoAte: null, lease: null,
-        intervencao: dados.intervencao === true || alertaTecnico, podeTentar: dados.podeTentar === true
+        ...p.reembolso, ...dadosReembolso, status, ultimoResultado, reservadoAte: null, lease: null,
+        intervencao: dadosReembolso.intervencao === true || alertaTecnico, podeTentar: dadosReembolso.podeTentar === true
       };
       const intervalo = espera && alertaTecnico ? Math.max(espera, 15 * MINUTO) : espera;
-      const proxima = modo === 'consulta' && !espera && status !== CONCLUIDO && status !== FALHOU
+      const proxima = reserva.consultar && !espera && status !== CONCLUIDO && status !== FALHOU
         ? p.reembolsoProximaEm : intervalo ? new Date(atual.getTime() + intervalo) : null;
       tx.update(ref, { reembolso, reembolsoProximaEm: proxima ?? null });
-      tx.update(reserva.historico, { resultado: ultimoResultado, status, concluidaEm: atual, operacaoId: reembolso.operacaoId ?? null });
-      return reembolsoPublico(reembolso, modo === 'manual');
+      tx.update(reserva.historico, {
+        resultado: ultimoResultado, status, concluidaEm: atual, operacaoId: reembolso.operacaoId ?? null,
+        ...(detalheProvedor || {})
+      });
+      const publico = reembolsoPublico(reembolso, modo === 'manual' || modo === 'conferir');
+      return modo === 'manual' && detalheProvedor ? { ...publico, detalheProvedor } : publico;
     });
   }
 
@@ -258,10 +339,12 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
       fila = { docs: grupos.flatMap(grupo => grupo.docs) };
       // Também identifica um pagamento indicado cujo encerramento ocorreu antes da publicação deste fluxo.
       for (const doc of fila.docs) {
+        if (!pertenceAoAmbiente(doc.data(), c)) continue;
         if (doc.data().reembolso) continue;
         await db.runTransaction(async tx => {
           const ref = pagamentos.doc(doc.id);
           const p = (await tx.get(ref)).data();
+          if (!pertenceAoAmbiente(p, c)) return;
           if (!p || p.status !== 'APROVADO' || !ID.test(p.caronaId || '')) return;
           const carona = (await tx.get(db.collection('caronas').doc(p.caronaId))).data();
           if (!carona || millis(carona.iniciadaEm) !== null) return;

@@ -14,10 +14,11 @@ const tempSplit = mkdtempSync(join(tmpdir(), 'hitchhike-split-'));
 process.env.DB_PATH = join(tempSplit, 'test.sqlite');
 delete process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 
-const { calcularSplit, conferirRepasse, lerTarifaEstimadaBp } = await import('../split.js');
-const { cifrar, decifrar, lerChaveCifra, criarOauthMercadoPago } = await import('../mercadopagoOauth.js');
+const { calcularSplit, conferirRepasse, lerTarifaEstimadaBp, sobraArredondamentoTarifa } = await import('../split.js');
+const { cifrar, decifrar, lerChaveCifra, criarOauthMercadoPago, contaOAuthTesteVerificada, contaOAuthFicticiaVerificada } = await import('../mercadopagoOauth.js');
 const { criarTratadorPagamentos } = await import('../pagamentos.js');
-const { agendarReembolso } = await import('../reembolsos.js');
+const { criarServicoCaronas } = await import('../caronasApi.js');
+const { agendarReembolso, resumirRecusaProvedor } = await import('../reembolsos.js');
 const { montarPagamento, definirProvedorParaTeste } = await import('../firebaseMotoristas.js');
 const { server: servidorAdmin } = await import('../server.js');
 const { db: sqliteAdmin } = await import('../db.js');
@@ -95,9 +96,9 @@ function montar({ respostasMp = [], configPag = {}, configOauth = {}, firestore,
   return { store, chamadas, fila, oauth, servidor, relogio, bancoOauth, logsOauth, tratar };
 }
 
-async function vincular(oauth, fila, resposta = respostaToken(), titular = respostaTitular()) {
+async function vincular(oauth, fila, resposta = respostaToken(), titular = respostaTitular(), uid = 'mot1') {
   fila.push(resposta, titular);
-  const url = new URL(await oauth.iniciar('mot1'));
+  const url = new URL(await oauth.iniciar(uid));
   return oauth.concluir('codigo-de-autorizacao-1', url.searchParams.get('state'));
 }
 
@@ -466,7 +467,7 @@ test('preferência com split: token do motorista, marketplace_fee e Pix', async 
     assert.equal(chamada.corpo.payment_methods.default_payment_method_id, 'pix');
     assert.ok(chamada.corpo.payment_methods.excluded_payment_types.some(t => t.id === 'credit_card'));
     assert.ok(!chamada.corpo.payment_methods.excluded_payment_types.some(t => ['bank_transfer', 'account_money'].includes(t.id)));
-    assert.equal(chamada.corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook?pid=auto1');
+    assert.equal(chamada.corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook?source_news=webhooks&pid=auto1');
     const doc = ctx.store.docs.get('pagamentos/auto1');
     assert.equal(doc.split, true);
     assert.equal(doc.mpCollectorId, '555');
@@ -478,6 +479,147 @@ test('preferência com split: token do motorista, marketplace_fee e Pix', async 
     assert.equal(doc.reconciliacao, 'PENDENTE');
     assert.ok(!JSON.stringify(doc).includes(TOKEN_MOTORISTA_MP));
   } finally { await encerrar(ctx.servidor); }
+});
+
+test('split escolhe o OAuth do motorista da carona e calcula os repasses para diferentes valores', async () => {
+  for (const [uid, collectorId] of [['mot1', 555], ['mot2', 556]]) {
+    for (const valor of [2.50, 20, 39.99]) {
+      const documentos = cenario();
+      documentos['usuarios/' + uid] = { status: 'ATIVO' };
+      Object.assign(documentos['caronas/carona1'], { motoristaUid: uid, valor });
+      documentos['solicitacoes_caronas/carona1_pass1'].motoristaUid = uid;
+      const ctx = montar({ firestore: criarFirestore(documentos), configOauth: { motoristasTeste: ['555', '556'] },
+        configPag: { metodoSplit: 'SALDO', tarifaSaldoBp: 500, urlCheckoutSplit: 'init_point' } });
+      const token = 'TEST-ficticio-' + uid;
+      await vincular(ctx.oauth, ctx.fila, respostaToken({ user_id: collectorId, access_token: token }), respostaTitular(collectorId), uid);
+      const baseCentavos = Math.round(valor * 100);
+      const taxaCentavos = Math.floor((baseCentavos * 25 + 50) / 100);
+      const totalCentavos = baseCentavos + taxaCentavos;
+      const tarifaCentavos = Math.ceil(totalCentavos * 0.05);
+      const comissaoCentavos = taxaCentavos - tarifaCentavos;
+      ctx.fila.push(respostaTitular(collectorId), respostaPreferenciaSplit({
+        collector_id: collectorId, marketplace_fee: comissaoCentavos / 100
+      }));
+      const base = await iniciar(ctx.servidor);
+      try {
+        assert.equal((await preferencia(base)).status, 201);
+        const enviada = ctx.chamadas.find(c => c.url.endsWith('/checkout/preferences'));
+        assert.equal(enviada.headers.Authorization, 'Bearer ' + token);
+        assert.equal(enviada.corpo.items[0].unit_price, totalCentavos / 100);
+        assert.equal(enviada.corpo.marketplace_fee, comissaoCentavos / 100);
+        ctx.fila.push({ status: 200, dados: pagamentoMp({
+          collector_id: collectorId, transaction_amount: totalCentavos / 100, payment_method_id: 'account_money',
+          fee_details: [
+            { type: 'mercadopago_fee', amount: tarifaCentavos / 100 },
+            { type: 'application_fee', amount: comissaoCentavos / 100 }
+          ], transaction_details: { net_received_amount: valor }
+        }) });
+        await webhook(base, '987654321');
+        const p = ctx.store.docs.get('pagamentos/auto1');
+        assert.equal(p.status, 'APROVADO');
+        assert.equal(p.reconciliacao, 'CONFERIDA');
+        assert.equal(p.liquidoMotoristaCentavos, baseCentavos);
+      } finally { await encerrar(ctx.servidor); }
+    }
+  }
+});
+
+test('OAuth verificado autoriza preferência e consulta após emissão e renovação sem depender do prefixo', async () => {
+  for (const renovar of [false, true]) {
+    const ctx = montar();
+    await vincular(ctx.oauth, ctx.fila, respostaToken({
+      access_token: 'APP_USR-ficticio-verificado', expires_in: renovar ? 60 : 3600
+    }));
+    const token = renovar ? 'APP_USR-ficticio-renovado' : 'APP_USR-ficticio-verificado';
+    if (renovar) ctx.fila.push(respostaToken({ access_token: token }), respostaTitular());
+    ctx.fila.push(respostaTitular(), respostaPreferenciaSplit());
+    const base = await iniciar(ctx.servidor);
+    try {
+      const r = await preferencia(base);
+      assert.equal(r.status, 201);
+      assert.equal(ctx.chamadas.find(c => c.url.endsWith('/checkout/preferences')).headers.Authorization, 'Bearer ' + token);
+      const conta = await ctx.oauth.obterContaMotorista('mot1');
+      assert.equal(contaOAuthTesteVerificada(conta), true);
+      assert.equal(contaOAuthTesteVerificada({ ...conta, sandboxVerificado: false }), false);
+      assert.equal(contaOAuthTesteVerificada({ accessToken: TOKEN_MOTORISTA_MP, collectorId: '555' }), false);
+      ctx.fila.push({ status: 200, dados: { paging: { total: 1 }, results: [pagamentoMp()] } });
+      const consulta = await fetch(base + '/api/pagamentos/auto1/status', {
+        headers: { Authorization: 'Bearer ' + TOKEN_PASSAGEIRO }
+      });
+      assert.equal((await consulta.json()).status, 'APROVADO');
+      assert.equal(ctx.chamadas.find(c => c.url.includes('/v1/payments/search?')).headers.Authorization, 'Bearer ' + token);
+    } finally { await encerrar(ctx.servidor); }
+  }
+});
+
+test('split configura URL explícita na criação e retomada e preserva o valor-base com tarifa SALDO fictícia', async () => {
+  for (const campo of ['init_point', 'sandbox_init_point']) {
+    const configPag = { urlCheckoutSplit: campo, metodoSplit: 'SALDO', tarifaSaldoBp: 237 };
+    const ctx = montar({ configPag });
+    await vincular(ctx.oauth, ctx.fila);
+    const resposta = respostaPreferenciaSplit({ marketplace_fee: 4.40 });
+    ctx.fila.push(respostaTitular(), resposta);
+    const base = await iniciar(ctx.servidor);
+    try {
+      const criada = await preferencia(base);
+      assert.equal(criada.status, 201);
+      const checkout = await criada.json();
+      assert.equal(checkout.checkoutUrl, resposta.dados[campo]);
+      const p = ctx.store.docs.get('pagamentos/auto1');
+      assert.equal(p.splitCheckoutUrl, campo);
+      assert.equal(p.splitMetodo, 'SALDO');
+      assert.equal(p.tarifaEstimadaCentavos, 60);
+      assert.equal(p.marketplaceFeeCentavos, 440);
+      assert.equal(p.motoristaPrevistoCentavos, 2000);
+      configPag.urlCheckoutSplit = campo === 'init_point' ? 'sandbox_init_point' : 'init_point';
+      ctx.fila.push({ status: 200, dados: { ...resposta.dados, expires: true,
+        expiration_date_to: p.checkoutVenceEm.toISOString() } }, pesquisaVazia);
+      const retomada = await preferencia(base);
+      assert.equal(retomada.status, 200);
+      assert.deepEqual(await retomada.json(), checkout);
+      assert.equal(ctx.chamadas.filter(c => c.url.endsWith('/checkout/preferences')).length, 1);
+      const pagamentoSaldo = pagamentoMp({
+        payment_method_id: 'account_money', fee_details: [
+          { type: 'mercadopago_fee', amount: 0.60 }, { type: 'application_fee', amount: 4.40 }
+        ]
+      });
+      ctx.fila.push({ status: 200, dados: { ...pagamentoSaldo, live_mode: true } });
+      await webhook(base, '987654321');
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'DIVERGENTE');
+      ctx.fila.push({ status: 200, dados: pagamentoSaldo });
+      await webhook(base, '987654321');
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').reconciliacao, 'CONFERIDA');
+    } finally { await encerrar(ctx.servidor); }
+  }
+});
+
+test('split rejeita configuração e URL inseguras inclusive quando init_point está selecionado', async () => {
+  for (const campo of ['outro', 'https://checkout.example.test']) {
+    const ctx = montar({ configPag: { urlCheckoutSplit: campo } });
+    const base = await iniciar(ctx.servidor);
+    try {
+      assert.equal((await preferencia(base)).status, 503);
+      assert.equal(ctx.chamadas.length, 0);
+    } finally { await encerrar(ctx.servidor); }
+  }
+  for (const url of [
+    'https://checkout.example.test/?pref_id=pref-split-1',
+    'http://www.mercadopago.com.br/?pref_id=pref-split-1',
+    'https://credencial@www.mercadopago.com.br/?pref_id=pref-split-1',
+    'https://www.mercadopago.com.br:444/?pref_id=pref-split-1',
+    'https://www.mercadopago.com.br/?pref_id=outro'
+  ]) {
+    const ctx = montar({ configPag: { urlCheckoutSplit: 'init_point' } });
+    await vincular(ctx.oauth, ctx.fila);
+    ctx.fila.push(respostaTitular(), respostaPreferenciaSplit({ init_point: url }));
+    const base = await iniciar(ctx.servidor);
+    try {
+      const r = await preferencia(base);
+      assert.equal(r.status, 502);
+      assert.equal((await r.json()).checkoutUrl, undefined);
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').splitPreferenciaConfirmada, false);
+    } finally { await encerrar(ctx.servidor); }
+  }
 });
 
 const pesquisaVazia = { status: 200, dados: { paging: { total: 0 }, results: [] } };
@@ -599,7 +741,11 @@ test('split com saldo ou cartão usa a tarifa individual e só concilia o meio s
       const meios = post.corpo.payment_methods;
       assert.ok(meios.excluded_payment_types.some(t => t.id === 'bank_transfer'));
       assert.equal(meios.excluded_payment_types.some(t => t.id === 'credit_card'), metodo === 'SALDO');
-      if (metodo === 'CARTAO') assert.equal(meios.installments, 1);
+      if (metodo === 'CARTAO') {
+        assert.equal(meios.installments, 1);
+        assert.equal(meios.default_installments, 1);
+        assert.equal(ctx.store.docs.get('pagamentos/auto1').ambiente, 'TESTE');
+      }
       const pagamento = ctx.store.docs.get('pagamentos/auto1');
       assert.equal(pagamento.splitMetodo, metodo);
       assert.equal(pagamento.tarifaEstimadaBp, tarifa);
@@ -616,6 +762,66 @@ test('split com saldo ou cartão usa a tarifa individual e só concilia o meio s
   }
 });
 
+test('cartão de homologação exige uma parcela, sandbox, comprador autorizado e usa tarifa própria com Pix restrito', async () => {
+  for (const [valor, uid, collectorId] of [[2.50, 'mot1', 555], [20, 'mot2', 556], [39.99, 'mot3', 557]]) {
+    const documentos = cenario();
+    documentos['usuarios/' + uid] = { status: 'ATIVO' };
+    Object.assign(documentos['caronas/carona1'], { motoristaUid: uid, valor });
+    documentos['solicitacoes_caronas/carona1_pass1'].motoristaUid = uid;
+    const ctx = montar({ firestore: criarFirestore(documentos), configOauth: { motoristasTeste: [String(collectorId)] },
+      configPag: { metodoSplit: 'CARTAO', tarifaCartaoBp: 237, tarifaSaldoBp: 500, tarifaBp: 99,
+        restringirPix: true, urlCheckoutSplit: 'init_point' } });
+    await vincular(ctx.oauth, ctx.fila, respostaToken({ user_id: collectorId }), respostaTitular(collectorId), uid);
+    const baseCentavos = Math.round(valor * 100);
+    const taxaCentavos = Math.floor((baseCentavos * 25 + 50) / 100);
+    const totalCentavos = baseCentavos + taxaCentavos;
+    const tarifaCentavos = Math.ceil(totalCentavos * 237 / 10000);
+    const comissaoCentavos = taxaCentavos - tarifaCentavos;
+    const pref = respostaPreferenciaSplit({ collector_id: collectorId, marketplace_fee: comissaoCentavos / 100 });
+    ctx.fila.push(respostaTitular(collectorId), pref);
+    const base = await iniciar(ctx.servidor);
+    try {
+      const r = await preferencia(base);
+      assert.equal(r.status, 201);
+      const checkout = await r.json();
+      assert.equal(checkout.checkoutUrl, pref.dados.init_point);
+      const post = ctx.chamadas.find(c => c.url.endsWith('/checkout/preferences'));
+      assert.equal(post.corpo.marketplace_fee, comissaoCentavos / 100);
+      assert.equal(post.corpo.payment_methods.installments, 1);
+      assert.equal(post.corpo.payment_methods.default_installments, 1);
+      const mp = pagamentoMp({ collector_id: collectorId, transaction_amount: totalCentavos / 100,
+        payment_method_id: 'master', payment_type_id: 'credit_card', installments: 1,
+        fee_details: [{ type: 'mercadopago_fee', amount: tarifaCentavos / 100 },
+          { type: 'application_fee', amount: comissaoCentavos / 100 }],
+        transaction_details: { net_received_amount: valor } });
+      const registro = ctx.store.docs.get('pagamentos/auto1');
+      assert.equal(registro.tarifaEstimadaBp, 237);
+      for (const alteracao of [
+        { installments: 2 }, { installments: undefined }, { payment_type_id: 'debit_card' },
+        { live_mode: true }, { live_mode: undefined }, { payer: { id: 888 } },
+        { collector_id: 999 }, { currency_id: 'USD' }
+      ]) {
+        ctx.fila.push({ status: 200, dados: { ...mp, ...alteracao } });
+        await webhook(base, '987654321');
+        assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'DIVERGENTE');
+      }
+      ctx.store.docs.get('pagamentos/auto1').ambiente = 'PRODUCAO';
+      ctx.fila.push({ status: 200, dados: mp });
+      await webhook(base, '987654321');
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'DIVERGENTE');
+      ctx.store.docs.get('pagamentos/auto1').ambiente = 'TESTE';
+      ctx.fila.push({ status: 200, dados: mp });
+      await webhook(base, '987654321');
+      const aprovado = ctx.store.docs.get('pagamentos/auto1');
+      assert.equal(aprovado.status, 'APROVADO');
+      assert.equal(aprovado.reconciliacao, 'CONFERIDA');
+      assert.equal(aprovado.liquidoMotoristaCentavos, baseCentavos);
+      assert.equal((await preferencia(base)).status, 409);
+      assert.equal(ctx.chamadas.filter(c => c.url.endsWith('/checkout/preferences')).length, 1);
+    } finally { await encerrar(ctx.servidor); }
+  }
+});
+
 test('preferência: split desligado mantém o fluxo atual com o token da plataforma', async () => {
   const ctx = montar({ configPag: { splitAtivo: false } });
   const base = await iniciar(ctx.servidor);
@@ -625,7 +831,7 @@ test('preferência: split desligado mantém o fluxo atual com o token da platafo
     assert.equal(ctx.chamadas[0].headers.Authorization, 'Bearer TEST-TOKEN-PLATAFORMA');
     assert.equal(ctx.chamadas[0].corpo.marketplace_fee, undefined);
     assert.equal(ctx.chamadas[0].corpo.payment_methods, undefined);
-    assert.equal(ctx.chamadas[0].corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook');
+    assert.equal(ctx.chamadas[0].corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook?source_news=webhooks');
     assert.equal(ctx.store.docs.get('pagamentos/auto1').split, false);
   } finally { await encerrar(ctx.servidor); }
 });
@@ -649,17 +855,18 @@ test('preferência com split: motorista sem conta vinculada e configuração inc
 });
 
 test('split bloqueia comprador, credencial, identidade e configuração inválidas antes de criar preferência', async () => {
-  for (const [configPag, token, titular, status, consultas] of [
+  for (const [configPag, token, titular, status, consultas, revogarSandbox] of [
     [{ compradoresSplit: new Map() }, {}, 555, 503, 0],
     [{ compradoresSplit: new Map([['outro', '777']]) }, {}, 555, 403, 0],
     [{ compradoresSplit: new Map([['pass1', '999']]) }, {}, 555, 403, 0],
     [{ compradoresSplit: new Map([['pass1', '555']]), testeCompradores: ['555'] }, {}, 555, 403, 0],
     [{ restringirPix: false }, {}, 555, 503, 0],
-    [{}, { access_token: 'APP_USR-ficticio' }, 555, 403, 0],
+    [{}, {}, 555, 409, 0, true],
     [{}, {}, 999, 403, 1]
   ]) {
     const ctx = montar({ configPag });
     await vincular(ctx.oauth, ctx.fila, respostaToken(token));
+    if (revogarSandbox) ctx.bancoOauth.prepare('UPDATE mp_contas SET sandbox_verificado=0').run();
     ctx.chamadas.length = 0;
     ctx.fila.push(respostaTitular(titular));
     const base = await iniciar(ctx.servidor);
@@ -922,9 +1129,14 @@ test('endpoint administrativo /api/pagamentos-admin: exige sessão de administra
       headers: { 'Content-Type': 'application/json', ...headers }, body: '{}' });
     assert.equal((await tentar({})).status, 401);
     assert.equal((await tentar({ cookie, 'sec-fetch-site': 'cross-site' })).status, 403);
+    const conferir = headers => fetch(rotaReembolso.replace('/tentar', '/conferir'), { method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers }, body: '{}' });
+    assert.equal((await conferir({})).status, 401);
+    assert.equal((await conferir({ cookie, 'sec-fetch-site': 'cross-site' })).status, 403);
     const { tratarPagamentos } = await import('../pagamentos.js');
     const habilitados = tratarPagamentos.reembolsosHabilitados;
     const tentativaOriginal = tratarPagamentos.tentarReembolso;
+    const conferenciaOriginal = tratarPagamentos.conferirReembolso;
     try {
       tratarPagamentos.reembolsosHabilitados = () => false;
       assert.equal((await tentar({ cookie })).status, 409);
@@ -935,11 +1147,19 @@ test('endpoint administrativo /api/pagamentos-admin: exige sessão de administra
         return { status: 'REEMBOLSO_EM_PROCESSAMENTO', ultimoResultado: 'AGUARDANDO_MERCADO_PAGO' };
       };
       assert.equal((await tentar({ cookie })).status, 200);
+      tratarPagamentos.tentarReembolso = () => assert.fail('Conferência não pode solicitar devolução');
+      tratarPagamentos.conferirReembolso = async (id, autor) => {
+        assert.equal(id, 'pag1');
+        assert.equal(autor, 'finadmin@example.com');
+        return { status: 'REEMBOLSO_FALHOU', ultimoResultado: 'REEMBOLSO_NAO_AUTORIZADO', valorDevolvidoCentavos: 0 };
+      };
+      assert.equal((await (await conferir({ cookie })).json()).reembolso.valorDevolvidoCentavos, 0);
       const acoes = sqliteAdmin.prepare('SELECT action FROM audit WHERE target = ?').all('pag1');
       assert.ok(acoes.some(a => a.action === 'nova tentativa de reembolso solicitada'));
     } finally {
       tratarPagamentos.reembolsosHabilitados = habilitados;
       tratarPagamentos.tentarReembolso = tentativaOriginal;
+      tratarPagamentos.conferirReembolso = conferenciaOriginal;
     }
 
     // Mesmo autenticado, POST em /api/pagamentos-admin não é permitido (somente leitura GET)
@@ -996,5 +1216,1014 @@ test('endpoint administrativo /api/pagamentos-admin: exige sessão de administra
     await encerrar(servidorAdmin);
     sqliteAdmin.close();
     rmSync(tempSplit, { recursive: true, force: true });
+  }
+});
+
+const TOKEN_MKT_FICTICIO = 'APP_USR-marketplace-ficticio-teste';
+const TOKEN_MOT_FICTICIO = 'APP_USR-motorista-ficticio-teste';
+const respostaClientCreds = (extra = {}) => ({
+  status: 200,
+  dados: { access_token: TOKEN_MKT_FICTICIO, user_id: 3887138532, live_mode: true, ...extra }
+});
+const respostaPerfilTeste = (id, extra = {}) => ({
+  status: 200,
+  dados: { id, site_id: 'MLB', tags: ['user_product_seller', 'test_user', 'normal'], ...extra }
+});
+const respostaOauthFicticio = (extra = {}) => ({
+  status: 200,
+  dados: {
+    access_token: TOKEN_MOT_FICTICIO,
+    refresh_token: REFRESH_MOTORISTA_MP,
+    user_id: 3796774566,
+    expires_in: 15552000,
+    live_mode: true,
+    ...extra
+  }
+});
+
+function montarFicticio({ configOauth = {}, configPag = {}, bancoOauth = new DatabaseSync(':memory:'), firestore } = {}) {
+  return montar({
+    bancoOauth,
+    firestore,
+    configOauth: {
+      clientId: '6537436410616802',
+      modoTeste: 'CONTAS_FICTICIAS',
+      marketplacesTeste: ['3887138532'],
+      motoristasTeste: ['3796774566'],
+      ...configOauth
+    },
+    configPag: {
+      oauthModoTeste: 'CONTAS_FICTICIAS',
+      clientId: '6537436410616802',
+      testeMarketplaces: ['3887138532'],
+      compradoresSplit: new Map([['pass1', '3797087942']]),
+      testeCompradores: ['3797087942'],
+      metodoSplit: 'SALDO',
+      tarifaSaldoBp: 500,
+      urlCheckoutSplit: 'init_point',
+      restringirPix: true,
+      ...configPag
+    }
+  });
+}
+
+async function vincularFicticio(ctx, {
+  tokenOauth = respostaOauthFicticio(),
+  perfilMkt = respostaPerfilTeste(3887138532),
+  perfilMot = respostaPerfilTeste(3796774566),
+  uid = 'mot1'
+} = {}) {
+  ctx.fila.push(respostaClientCreds(), perfilMkt);
+  const url = new URL(await ctx.oauth.iniciar(uid));
+  ctx.fila.push(respostaClientCreds(), perfilMkt, tokenOauth, perfilMot);
+  return ctx.oauth.concluir('codigo-ficticio-1', url.searchParams.get('state'));
+}
+
+async function cancelamentoPagoComSaldo() {
+  const ctx = montarFicticio({ configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctx);
+  ctx.chamadas.length = 0;
+  const mp = pagamentoMp({ live_mode: true, collector_id: 3796774566, payer: { id: 3797087942 },
+    payment_method_id: 'account_money' });
+  ctx.store.docs.set('pagamentos/auto1', {
+    ambiente: 'TESTE', status: 'APROVADO', split: true, splitModoTeste: 'CONTAS_FICTICIAS', splitMetodo: 'SALDO',
+    splitIsolamentoFicticioConfirmado: true, splitPreferenciaConfirmada: true, reconciliacao: 'CONFERIDA',
+    caronaId: 'carona1', motoristaUid: 'mot1', passageiroUid: 'pass1', solicitacaoId: 'carona1_pass1',
+    mpPaymentId: String(mp.id), mpCollectorId: '3796774566', mpPayerId: '3797087942', mpMarketplaceId: '3887138532',
+    mpClientId: '6537436410616802', totalCentavos: 2500, valorBaseCentavos: 2000
+  });
+  const caronas = criarServicoCaronas({ firestore: () => ctx.store, agoraMs: () => ctx.relogio.t,
+    serverTimestamp: () => new Date(ctx.relogio.t) });
+  const cancelada = await caronas.cancelar('mot1', 'carona1', 'Cancelamento de teste pelo motorista');
+  assert.equal(cancelada.solicitacoesCanceladas, 1);
+  const registro = () => ctx.store.docs.get('pagamentos/auto1');
+  assert.equal(registro().reembolso.status, 'REEMBOLSO_PENDENTE');
+  const leitura = (refunds, original = mp) => [
+    { status: 200, dados: original }, respostaPerfilTeste(3796774566), { status: 200, dados: refunds }
+  ];
+  return { ctx, mp, registro, leitura };
+}
+
+test('cancelamento com SALDO: 401 agenda apenas leituras e concilia devolução parcial e integral sem duplicidade', async () => {
+  const { ctx, mp, registro, leitura } = await cancelamentoPagoComSaldo();
+  const base = await iniciar(ctx.servidor);
+  try {
+    ctx.fila.push(...leitura([]), { status: 401, dados: { error: 'unauthorized', cause: [{ code: 7 }] } });
+    await Promise.all([ctx.tratar.varrerReembolsos(), ctx.tratar.varrerReembolsos()]);
+    const p = registro();
+    assert.equal(p.reembolso.ultimoResultado, 'REEMBOLSO_NAO_AUTORIZADO');
+    assert.equal(p.reembolso.podeTentar, false);
+    assert.equal(p.reembolso.valorDevolvidoCentavos, 0);
+    assert.ok(p.reembolsoProximaEm > new Date(ctx.relogio.t));
+    assert.equal(await ctx.tratar.tentarReembolso('auto1', 'admin'), null);
+    const tentativa = ctx.store.docs.get('pagamentos/auto1/tentativas_reembolso/1');
+    assert.deepEqual(tentativa.provedorCausasCodigos, ['7']);
+    const linha = montarPagamento('auto1', p);
+    assert.equal(linha.pagamentoDevolucaoMp, String(mp.id));
+    assert.equal(linha.vendedorDevolucaoMp, String(mp.collector_id));
+    ctx.relogio.t = p.reembolsoProximaEm.getTime();
+    ctx.fila.push({ erroRede: true });
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(registro().reembolso.somenteConsulta, true);
+    assert.ok(registro().reembolsoProximaEm > new Date(ctx.relogio.t));
+    const parcial = { id: 711, payment_id: mp.id, amount: 5, status: 'approved' };
+    ctx.fila.push(...leitura([parcial]));
+    const r = await ctx.tratar.conferirReembolso('auto1', 'admin');
+    assert.equal(r.valorDevolvidoCentavos, 500);
+    assert.deepEqual(r.operacoesConfirmadas, ['711']);
+    const pendente = { id: 712, payment_id: mp.id, amount: 20, status: 'pending' };
+    ctx.relogio.t = registro().reembolsoProximaEm.getTime();
+    ctx.fila.push(...leitura([parcial, pendente]));
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(registro().reembolso.status, 'REEMBOLSO_EM_PROCESSAMENTO');
+    assert.equal(registro().reembolso.valorDevolvidoCentavos, 500);
+    // O webhook é um aviso. Só os GETs autenticados com o OAuth do vendedor confirmam o total.
+    const devolvido = { ...mp, status: 'refunded', transaction_amount_refunded: 25 };
+    ctx.fila.push({ status: 200, dados: devolvido }, ...leitura([parcial, { ...pendente, status: 'approved' }], devolvido));
+    const aviso = await webhook(base, String(mp.id));
+    assert.equal(aviso.status, 200);
+    assert.equal((await aviso.json()).resultado, 'REEMBOLSADO');
+    assert.equal(registro().reembolso.status, 'REEMBOLSADO');
+    assert.deepEqual(registro().reembolso.operacoesConfirmadas, ['711', '712']);
+    assert.equal(registro().reembolso.valorDevolvidoCentavos, 2500);
+    assert.equal(registro().reembolsoProximaEm, null);
+    const status = await fetch(base + '/api/pagamentos/auto1/status', { headers: { Authorization: 'Bearer ' + TOKEN_PASSAGEIRO } });
+    assert.equal((await status.json()).reembolso.status, 'REEMBOLSADO');
+    const posts = ctx.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds'));
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].corpo, {});
+    assert.ok(posts[0].headers['X-Idempotency-Key']);
+    assert.equal(posts[0].headers.Authorization, 'Bearer ' + TOKEN_MOT_FICTICIO);
+    assert.equal(ctx.fila.length, 0);
+  } finally { await encerrar(ctx.servidor); ctx.bancoOauth.close(); }
+});
+
+test('recusa 401 legada no histórico: até o botão antigo confere por GET e volta a acompanhar a devolução externa', async () => {
+  const { ctx, registro, leitura, mp } = await cancelamentoPagoComSaldo();
+  try {
+    const p = registro();
+    Object.assign(p.reembolso, { status: 'REEMBOLSO_FALHOU', podeTentar: true, tentativas: 2,
+      ultimoResultado: 'RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO' });
+    p.reembolsoProximaEm = null;
+    ctx.store.docs.set('pagamentos/auto1/tentativas_reembolso/1', { provedorHttpStatus: 401, provedorCausasCodigos: ['7'] });
+    ctx.store.docs.set('pagamentos/auto1/tentativas_reembolso/2', { modo: 'consulta' });
+    ctx.fila.push(...leitura([]));
+    const resultado = await ctx.tratar.tentarReembolso('auto1', 'admin');
+    assert.equal(resultado.somenteConsulta, true);
+    assert.equal(resultado.valorDevolvidoCentavos, 0);
+    ctx.relogio.t = registro().reembolsoProximaEm.getTime();
+    ctx.fila.push(...leitura([{ id: 713, payment_id: mp.id, amount: 25, status: 'approved' }]));
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(registro().reembolso.status, 'REEMBOLSADO');
+    assert.equal(ctx.chamadas.filter(c => c.metodo === 'POST').length, 0);
+  } finally { ctx.bancoOauth.close(); }
+});
+
+test('oauth contas fictícias: confirma Marketplace test_user, gera/renova APP_USR sem test_token e isola da aplicação anterior', async () => {
+  const bancoOauth = new DatabaseSync(':memory:');
+  try {
+    // Primeiro cria um vínculo legado (sandbox / aplicação anterior) no mesmo SQLite.
+    const legado = montar({ bancoOauth, configOauth: { clientId: '5816274879284539', motoristasTeste: ['3796774566'] } });
+    await vincular(legado.oauth, legado.fila, respostaToken({ user_id: 3796774566 }), respostaTitular(3796774566));
+    assert.equal(await legado.oauth.vinculado('mot1'), true);
+
+    // Ao trocar para a nova aplicação 6537436410616802 em CONTAS_FICTICIAS, o vínculo anterior NÃO é reutilizado.
+    const ctx = montarFicticio({ bancoOauth });
+    assert.equal(await ctx.oauth.vinculado('mot1'), false);
+    assert.equal(await ctx.oauth.obterContaMotorista('mot1'), null);
+
+    // Novo vínculo OAuth envia authorization_code sem test_token e confirma Marketplace + motorista test_user.
+    await vincularFicticio(ctx, { tokenOauth: respostaOauthFicticio({ expires_in: 60 }) });
+    const troca = ctx.chamadas.find(c => c.corpo?.grant_type === 'authorization_code');
+    assert.equal(troca.corpo.client_id, '6537436410616802');
+    assert.equal(troca.corpo.test_token, undefined);
+    assert.equal(await ctx.oauth.vinculado('mot1'), true);
+
+    // Renovação revalida Marketplace e motorista test_user e mantém client_id/marketplace_id.
+    ctx.fila.push(
+      respostaClientCreds(),
+      respostaPerfilTeste(3887138532),
+      respostaOauthFicticio({ access_token: 'APP_USR-motorista-renovado', refresh_token: 'TG-refresh-ficticio-2', expires_in: 15552000 }),
+      respostaPerfilTeste(3796774566)
+    );
+    const conta = await ctx.oauth.obterContaMotorista('mot1');
+    assert.equal(conta.accessToken, 'APP_USR-motorista-renovado');
+    assert.equal(conta.collectorId, '3796774566');
+    assert.equal(conta.marketplaceId, '3887138532');
+    assert.equal(conta.clientId, '6537436410616802');
+    assert.equal(conta.modoTeste, 'CONTAS_FICTICIAS');
+    assert.equal(contaOAuthFicticiaVerificada(conta), true);
+
+    // Trocar novamente o clientId invalida o token salvo sem reutilizá-lo.
+    const outraApp = montarFicticio({ bancoOauth, configOauth: { clientId: '9999999999999999' } });
+    assert.equal(await outraApp.oauth.vinculado('mot1'), false);
+    assert.equal(await outraApp.oauth.obterContaMotorista('mot1'), null);
+  } finally { bancoOauth.close(); }
+});
+
+test('oauth contas fictícias: bloqueia Marketplace real, motorista real, contas repetidas ou modo inválido', async () => {
+  const semMkt = montarFicticio({ configOauth: { marketplacesTeste: [] } });
+  await assert.rejects(() => semMkt.oauth.iniciar('mot1'), e => e.codigo === 'oauth_nao_configurado');
+  const modoInvalido = montarFicticio({ configOauth: { modoTeste: 'PRODUCAO' } });
+  await assert.rejects(() => modoInvalido.oauth.iniciar('mot1'), e => e.codigo === 'oauth_nao_configurado');
+
+  // Titular da aplicação sem tag test_user (ex.: conta real 3793424595) é bloqueado já no iniciar().
+  for (const perfilMktInvalido of [
+    { status: 200, dados: { id: 3793424595, site_id: 'MLB', tags: ['normal'] } },
+    { status: 200, dados: { id: 3887138532, site_id: 'MLB', tags: ['normal'] } },
+    { status: 200, dados: { id: 3887138532, site_id: 'MLA', tags: ['test_user'] } }
+  ]) {
+    const ctx = montarFicticio();
+    ctx.fila.push(respostaClientCreds({ user_id: perfilMktInvalido.dados.id }), perfilMktInvalido);
+    await assert.rejects(() => ctx.oauth.iniciar('mot1'), e => e.codigo === 'marketplace_nao_confirmado');
+  }
+
+  // Motorista sem test_user, de outro site, com token TEST- ou igual ao Marketplace é bloqueado no concluir().
+  for (const [tokenOauth, perfilMot, codigo, extraOauth] of [
+    [respostaOauthFicticio(), { status: 200, dados: { id: 3796774566, site_id: 'MLB', tags: ['normal'] } }, 'producao_bloqueada', {}],
+    [respostaOauthFicticio(), respostaPerfilTeste(3796774566, { site_id: 'MLA' }), 'producao_bloqueada', {}],
+    [respostaOauthFicticio({ access_token: 'TEST-incompativel' }), respostaPerfilTeste(3796774566), 'producao_bloqueada', {}],
+    [respostaOauthFicticio({ user_id: 3887138532 }), respostaPerfilTeste(3887138532), 'conta_nao_autorizada', { motoristasTeste: ['3796774566', '3887138532'] }]
+  ]) {
+    const ctx = montarFicticio({ configOauth: extraOauth });
+    await assert.rejects(() => vincularFicticio(ctx, { tokenOauth, perfilMot }), e => e.codigo === codigo);
+    assert.equal(await ctx.oauth.vinculado('mot1'), false);
+  }
+});
+
+test('split contas fictícias: valida três contas test_user distintas, SALDO/init_point, live_mode=true na conciliação e reembolso', async () => {
+  for (const valor of [10, 20, 39.99]) {
+    const documentos = cenario();
+    documentos['caronas/carona1'].valor = valor;
+    const ctx = montarFicticio({ firestore: criarFirestore(documentos), configPag: { reembolsosAtivos: true } });
+    await vincularFicticio(ctx);
+    ctx.fila.length = 0;
+    ctx.chamadas.length = 0;
+
+    const baseCentavos = Math.round(valor * 100);
+    const taxaCentavos = Math.floor((baseCentavos * 25 + 50) / 100);
+    const totalCentavos = baseCentavos + taxaCentavos;
+    const tarifaCentavos = Math.ceil(totalCentavos * 0.05);
+    const comissaoCentavos = taxaCentavos - tarifaCentavos;
+    const pref = respostaPreferenciaSplit({
+      collector_id: 3796774566,
+      client_id: '6537436410616802',
+      marketplace_fee: comissaoCentavos / 100
+    });
+    ctx.fila.push(
+      respostaClientCreds(),
+      respostaPerfilTeste(3887138532),
+      respostaPerfilTeste(3796774566),
+      pref
+    );
+    const base = await iniciar(ctx.servidor);
+    try {
+      const r = await preferencia(base);
+      assert.equal(r.status, 201);
+      const dadosCheckout = await r.json();
+      assert.equal(dadosCheckout.checkoutUrl, pref.dados.init_point);
+      const enviada = ctx.chamadas.find(c => c.url.endsWith('/checkout/preferences'));
+      assert.equal(enviada.headers.Authorization, `Bearer ${TOKEN_MOT_FICTICIO}`);
+      assert.equal(enviada.corpo.marketplace_fee, comissaoCentavos / 100);
+      assert.ok(enviada.corpo.payment_methods.excluded_payment_types.some(t => t.id === 'credit_card'));
+      assert.ok(enviada.corpo.payment_methods.excluded_payment_types.some(t => t.id === 'bank_transfer'));
+
+      const pAntes = ctx.store.docs.get('pagamentos/auto1');
+      assert.equal(pAntes.splitModoTeste, 'CONTAS_FICTICIAS');
+      assert.equal(pAntes.splitIsolamentoFicticioConfirmado, true);
+      assert.equal(pAntes.mpMarketplaceId, '3887138532');
+      assert.equal(pAntes.mpClientId, '6537436410616802');
+      assert.equal(pAntes.mpCollectorId, '3796774566');
+      assert.equal(pAntes.mpPayerId, '3797087942');
+
+      const mpAprovado = pagamentoMp({
+        live_mode: true,
+        collector_id: 3796774566,
+        payer: { id: 3797087942 },
+        transaction_amount: totalCentavos / 100,
+        payment_method_id: 'account_money',
+        fee_details: [
+          { type: 'mercadopago_fee', amount: tarifaCentavos / 100 },
+          { type: 'application_fee', amount: comissaoCentavos / 100 }
+        ],
+        transaction_details: { net_received_amount: valor }
+      });
+      ctx.fila.push({ status: 200, dados: mpAprovado });
+      assert.equal((await webhook(base, '987654321')).status, 200);
+      const p = ctx.store.docs.get('pagamentos/auto1');
+      assert.equal(p.status, 'APROVADO');
+      assert.equal(p.reconciliacao, 'CONFERIDA');
+      assert.equal(p.liquidoMotoristaCentavos, baseCentavos);
+      assert.equal(p.comissaoRealCentavos, comissaoCentavos);
+
+      // Reembolso em CONTAS_FICTICIAS também exige motorista test_user MLB.
+      const carona = ctx.store.docs.get('caronas/carona1');
+      carona.status = 'CANCELADA';
+      Object.assign(p, agendarReembolso(p, carona, new Date(ctx.relogio.t)));
+      const refund = { id: 9877, payment_id: 987654321, amount: totalCentavos / 100, status: 'approved' };
+      ctx.fila.push(
+        { status: 200, dados: mpAprovado },
+        respostaPerfilTeste(3796774566),
+        { status: 200, dados: [] },
+        { status: 201, dados: refund },
+        { status: 200, dados: [refund] }
+      );
+      await ctx.tratar.varrerReembolsos();
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSADO');
+    } finally { await encerrar(ctx.servidor); }
+  }
+});
+
+test('split contas fictícias: bloqueia método não SALDO, sandbox_init_point, comprador igual ao Marketplace e live_mode=true sem isolamento', async () => {
+  for (const configPag of [
+    { metodoSplit: 'CARTAO', tarifaCartaoBp: 399 },
+    { metodoSplit: 'PIX', tarifaBp: 99 },
+    { urlCheckoutSplit: 'sandbox_init_point' },
+    { restringirPix: false },
+    { testeMarketplaces: [] },
+    { oauthModoTeste: 'INVALIDO' }
+  ]) {
+    const ctx = montarFicticio({ configPag });
+    const base = await iniciar(ctx.servidor);
+    try {
+      assert.equal((await preferencia(base)).status, 503);
+      assert.equal(ctx.chamadas.length, 0);
+    } finally { await encerrar(ctx.servidor); }
+  }
+
+  // Comprador igual ao Marketplace (3887138532) é bloqueado antes de criar preferência.
+  const mesmoComprador = montarFicticio({
+    configPag: { compradoresSplit: new Map([['pass1', '3887138532']]), testeCompradores: ['3887138532'] }
+  });
+  await vincularFicticio(mesmoComprador);
+  mesmoComprador.chamadas.length = 0;
+  mesmoComprador.fila.push(respostaClientCreds(), respostaPerfilTeste(3887138532));
+  let base = await iniciar(mesmoComprador.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 403);
+    assert.equal(mesmoComprador.store.docs.has('pagamentos/auto1'), false);
+  } finally { await encerrar(mesmoComprador.servidor); }
+
+  // Preferência devolvida com client_id divergente falha confirmação e mantém isolamento false.
+  const appDivergente = montarFicticio();
+  await vincularFicticio(appDivergente);
+  appDivergente.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '5816274879284539', marketplace_fee: 3.75 })
+  );
+  base = await iniciar(appDivergente.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 502);
+    const p = appDivergente.store.docs.get('pagamentos/auto1');
+    assert.equal(p.splitPreferenciaConfirmada, false);
+    assert.equal(p.splitIsolamentoFicticioConfirmado, false);
+  } finally { await encerrar(appDivergente.servidor); }
+
+  // Conciliação rejeita live_mode=true se o isolamento fictício não estiver confirmado ou se o meio não for account_money.
+  const ctx = montarFicticio();
+  await vincularFicticio(ctx);
+  ctx.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 3.75 })
+  );
+  base = await iniciar(ctx.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    const mpBase = pagamentoMp({
+      live_mode: true, collector_id: 3796774566, payer: { id: 3797087942 },
+      payment_method_id: 'account_money',
+      fee_details: [{ type: 'mercadopago_fee', amount: 1.25 }, { type: 'application_fee', amount: 3.75 }],
+      transaction_details: { net_received_amount: 20 }
+    });
+    // Sem isolamento confirmado -> DIVERGENTE
+    ctx.store.docs.get('pagamentos/auto1').splitIsolamentoFicticioConfirmado = false;
+    ctx.fila.push({ status: 200, dados: mpBase });
+    await webhook(base, '987654321');
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'DIVERGENTE');
+
+    // Meio diferente de account_money -> DIVERGENTE
+    ctx.store.docs.get('pagamentos/auto1').splitIsolamentoFicticioConfirmado = true;
+    ctx.fila.push({ status: 200, dados: { ...mpBase, payment_method_id: 'pix' } });
+    await webhook(base, '987654321');
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'DIVERGENTE');
+  } finally { await encerrar(ctx.servidor); }
+});
+
+
+test('sobraArredondamentoTarifa: aceita exclusivamente +1 centavo de arredondamento da tarifa a favor do motorista', () => {
+  const esperadoR10 = {
+    baseCentavos: 1000,
+    totalCentavos: 1250,
+    marketplaceFeeCentavos: 187,
+    tarifaEstimadaCentavos: 63,
+    tarifaEstimadaBp: 500
+  };
+  const repasseR10 = {
+    situacao: 'DIVERGENTE',
+    tarifaRealCentavos: 62,
+    comissaoRealCentavos: 187,
+    liquidoMotoristaCentavos: 1001,
+    diferencaMotoristaCentavos: 1
+  };
+  assert.equal(sobraArredondamentoTarifa(repasseR10, esperadoR10), true);
+  // Tarifa exata sem fração (R$ 20,00 -> total 2500 * 5% = 125,00 exato) não permite sobra de +1 centavo.
+  assert.equal(sobraArredondamentoTarifa({
+    tarifaRealCentavos: 124, comissaoRealCentavos: 375, liquidoMotoristaCentavos: 2001, diferencaMotoristaCentavos: 1
+  }, {
+    baseCentavos: 2000, totalCentavos: 2500, marketplaceFeeCentavos: 375, tarifaEstimadaCentavos: 125, tarifaEstimadaBp: 500
+  }), false);
+  // Prejuízo ao motorista (-1 centavo), diferença de +2 centavos, comissão alterada ou soma quebrada são rejeitados.
+  assert.equal(sobraArredondamentoTarifa({ ...repasseR10, tarifaRealCentavos: 64, liquidoMotoristaCentavos: 999, diferencaMotoristaCentavos: -1 }, esperadoR10), false);
+  assert.equal(sobraArredondamentoTarifa({ ...repasseR10, tarifaRealCentavos: 61, liquidoMotoristaCentavos: 1002, diferencaMotoristaCentavos: 2 }, esperadoR10), false);
+  assert.equal(sobraArredondamentoTarifa({ ...repasseR10, comissaoRealCentavos: 186, tarifaRealCentavos: 63 }, esperadoR10), false);
+  assert.equal(sobraArredondamentoTarifa({ ...repasseR10, tarifaRealCentavos: 61 }, esperadoR10), false);
+});
+
+test('split contas fictícias: R$ 10,00 com sobra de +1 centavo da tarifa aprova, registra auditoria e reembolsa de forma idempotente; conta errada, falta ao motorista e duplicidade seguem bloqueados', async () => {
+  // 1) Fluxo válido (R$ 10,00 -> total R$ 12,50; tarifa MP 0,62; comissão 1,87; motorista 10,01) -> aprova e reembolsa automaticamente.
+  const docs = cenario();
+  docs['caronas/carona1'].valor = 10;
+  const ctx = montarFicticio({ firestore: criarFirestore(docs), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctx);
+  ctx.fila.length = 0;
+  ctx.chamadas.length = 0;
+  ctx.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  let base = await iniciar(ctx.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    const mpArredondado = pagamentoMp({
+      live_mode: true,
+      collector_id: 3796774566,
+      payer: { id: 3797087942 },
+      transaction_amount: 12.5,
+      payment_method_id: 'account_money',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.62 },
+        { type: 'application_fee', amount: 1.87 }
+      ],
+      transaction_details: { net_received_amount: 10.01 }
+    });
+    ctx.fila.push({ status: 200, dados: mpArredondado });
+    assert.equal((await webhook(base, '987654321')).status, 200);
+    const p = ctx.store.docs.get('pagamentos/auto1');
+    assert.equal(p.status, 'APROVADO');
+    assert.equal(p.reconciliacao, 'CONFERIDA');
+    assert.equal(p.divergenciaFinanceira, false);
+    assert.equal(p.sobraArredondamentoTarifa, true);
+    assert.equal(p.diferencaMotoristaCentavos, 1);
+    assert.equal(p.tarifaRealCentavos, 62);
+    assert.equal(p.comissaoRealCentavos, 187);
+    assert.equal(p.liquidoMotoristaCentavos, 1001);
+
+    // Cancelamento da carona agenda e executa reembolso integral (R$ 12,50) de forma idempotente.
+    const carona = ctx.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(p, agendarReembolso(p, carona, new Date(ctx.relogio.t)));
+    const refund = { id: 9901, payment_id: 987654321, amount: 12.5, status: 'approved' };
+    ctx.fila.push(
+      { status: 200, dados: mpArredondado },
+      respostaPerfilTeste(3796774566),
+      { status: 200, dados: [] },
+      { status: 201, dados: refund },
+      { status: 200, dados: [refund] }
+    );
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSADO');
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.valorDevolvidoCentavos, 1250);
+    // Segunda varredura é idempotente e não gera novo POST /refunds.
+    await ctx.tratar.varrerReembolsos();
+    const postsReembolso = ctx.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds'));
+    assert.equal(postsReembolso.length, 1);
+    assert.deepEqual(postsReembolso[0].corpo, {});
+  } finally { await encerrar(ctx.servidor); }
+
+  // 2) Pagamento feito pela conta Marketplace (3887138532) em vez do comprador (3797087942) permanece DIVERGENTE e bloqueia reembolso.
+  const docsErrado = cenario();
+  docsErrado['caronas/carona1'].valor = 10;
+  const ctxErrado = montarFicticio({ firestore: criarFirestore(docsErrado), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctxErrado);
+  ctxErrado.fila.length = 0;
+  ctxErrado.chamadas.length = 0;
+  ctxErrado.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  base = await iniciar(ctxErrado.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    const mpContaMarketplace = pagamentoMp({
+      live_mode: true,
+      collector_id: 3796774566,
+      payer: { id: 3887138532 },
+      transaction_amount: 12.5,
+      payment_method_id: 'account_money',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.62 },
+        { type: 'application_fee', amount: 1.87 }
+      ],
+      transaction_details: { net_received_amount: 10.01 }
+    });
+    ctxErrado.fila.push({ status: 200, dados: mpContaMarketplace });
+    await webhook(base, '987654321');
+    const pErrado = ctxErrado.store.docs.get('pagamentos/auto1');
+    assert.equal(pErrado.status, 'DIVERGENTE');
+    const carona = ctxErrado.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(pErrado, agendarReembolso(pErrado, carona, new Date(ctxErrado.relogio.t)));
+    ctxErrado.fila.push({ status: 200, dados: mpContaMarketplace });
+    await ctxErrado.tratar.varrerReembolsos();
+    assert.equal(ctxErrado.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSO_FALHOU');
+    assert.equal(ctxErrado.store.docs.get('pagamentos/auto1').reembolso.ultimoResultado, 'DIVERGENCIA_FINANCEIRA');
+    assert.equal(ctxErrado.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds')).length, 0);
+  } finally { await encerrar(ctxErrado.servidor); }
+
+  // 3) Motorista recebendo menos que o valor-base (-1 centavo) continua divergente e bloqueia reembolso.
+  const docsMenor = cenario();
+  docsMenor['caronas/carona1'].valor = 10;
+  const ctxMenor = montarFicticio({ firestore: criarFirestore(docsMenor), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctxMenor);
+  ctxMenor.fila.length = 0;
+  ctxMenor.chamadas.length = 0;
+  ctxMenor.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  base = await iniciar(ctxMenor.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    ctxMenor.fila.push({
+      status: 200,
+      dados: pagamentoMp({
+        live_mode: true,
+        collector_id: 3796774566,
+        payer: { id: 3797087942 },
+        transaction_amount: 12.5,
+        payment_method_id: 'account_money',
+        fee_details: [
+          { type: 'mercadopago_fee', amount: 0.64 },
+          { type: 'application_fee', amount: 1.87 }
+        ],
+        transaction_details: { net_received_amount: 9.99 }
+      })
+    });
+    await webhook(base, '987654321');
+    const pMenor = ctxMenor.store.docs.get('pagamentos/auto1');
+    assert.equal(pMenor.status, 'APROVADO');
+    assert.equal(pMenor.reconciliacao, 'DIVERGENTE');
+    assert.equal(pMenor.divergenciaFinanceira, true);
+    assert.equal(pMenor.sobraArredondamentoTarifa, false);
+    const carona = ctxMenor.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(pMenor, agendarReembolso(pMenor, carona, new Date(ctxMenor.relogio.t)));
+    await ctxMenor.tratar.varrerReembolsos();
+    assert.equal(ctxMenor.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSO_FALHOU');
+    assert.equal(ctxMenor.store.docs.get('pagamentos/auto1').reembolso.ultimoResultado, 'DIVERGENCIA_FINANCEIRA');
+    assert.equal(ctxMenor.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds')).length, 0);
+  } finally { await encerrar(ctxMenor.servidor); }
+
+  // 4) Segundo pagamento aprovado na mesma referência sinaliza duplicidade e bloqueia reembolso automático.
+  const docsDup = cenario();
+  docsDup['caronas/carona1'].valor = 10;
+  const ctxDup = montarFicticio({ firestore: criarFirestore(docsDup), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctxDup);
+  ctxDup.fila.length = 0;
+  ctxDup.chamadas.length = 0;
+  ctxDup.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  base = await iniciar(ctxDup.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    const mpBase = pagamentoMp({
+      live_mode: true,
+      collector_id: 3796774566,
+      payer: { id: 3797087942 },
+      transaction_amount: 12.5,
+      payment_method_id: 'account_money',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.62 },
+        { type: 'application_fee', amount: 1.87 }
+      ],
+      transaction_details: { net_received_amount: 10.01 }
+    });
+    ctxDup.fila.push({ status: 200, dados: mpBase });
+    await webhook(base, '987654321');
+    ctxDup.fila.push({ status: 200, dados: { ...mpBase, id: 987654322 } });
+    await webhook(base, '987654322');
+    const pDup = ctxDup.store.docs.get('pagamentos/auto1');
+    assert.equal(pDup.mpPagamentoDuplicadoId, '987654322');
+    assert.equal(pDup.divergenciaFinanceira, true);
+    const carona = ctxDup.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(pDup, agendarReembolso(pDup, carona, new Date(ctxDup.relogio.t)));
+    await ctxDup.tratar.varrerReembolsos();
+    assert.equal(ctxDup.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSO_FALHOU');
+    assert.equal(ctxDup.store.docs.get('pagamentos/auto1').reembolso.ultimoResultado, 'DIVERGENCIA_FINANCEIRA');
+    assert.equal(ctxDup.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds')).length, 0);
+  } finally { await encerrar(ctxDup.servidor); }
+});
+
+
+test('reembolso: observabilidade segura sanitiza códigos do provedor e registra na tentativa sem vazar dados sensíveis', async () => {
+  const requestId = 'ad355e9d-cf1c-4792-af39-cc23f32290cf';
+  assert.equal(resumirRecusaProvedor({ status: 401, requestId }).provedorRequestId, requestId);
+  assert.deepEqual(resumirRecusaProvedor({
+    status: 400,
+    requestId: 'Bearer segredo-nao-gravar',
+    dados: {
+      error: 'bad_request',
+      message: 'Bearer APP_USR-segredo CPF 123.456.789-00',
+      cause: [
+        { code: 2007, description: 'Saldo insuficiente para passageiro@senacsp.edu.br' },
+        { code: '2007', description: 'duplicado' },
+        { code: 'invalid token with spaces', description: 'descartado' },
+        { code: 'insufficient_funds' }
+      ]
+    }
+  }), {
+    provedorHttpStatus: 400,
+    provedorErroCodigo: 'bad_request',
+    provedorCausasCodigos: ['2007', 'insufficient_funds']
+  });
+
+  const docs = cenario();
+  docs['caronas/carona1'].valor = 10;
+  const ctx = montarFicticio({ firestore: criarFirestore(docs), configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctx);
+  ctx.fila.length = 0;
+  ctx.chamadas.length = 0;
+  ctx.fila.push(
+    respostaClientCreds(),
+    respostaPerfilTeste(3887138532),
+    respostaPerfilTeste(3796774566),
+    respostaPreferenciaSplit({ collector_id: 3796774566, client_id: '6537436410616802', marketplace_fee: 1.87 })
+  );
+  const base = await iniciar(ctx.servidor);
+  try {
+    assert.equal((await preferencia(base)).status, 201);
+    const mpPago = pagamentoMp({
+      live_mode: true,
+      collector_id: 3796774566,
+      payer: { id: 3797087942 },
+      transaction_amount: 12.5,
+      payment_method_id: 'account_money',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.62 },
+        { type: 'application_fee', amount: 1.87 }
+      ],
+      transaction_details: { net_received_amount: 10.01 }
+    });
+    ctx.fila.push({ status: 200, dados: mpPago });
+    await webhook(base, '987654321');
+    const p = ctx.store.docs.get('pagamentos/auto1');
+    const carona = ctx.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(p, agendarReembolso(p, carona, new Date(ctx.relogio.t)));
+    ctx.fila.push(
+      { status: 200, dados: mpPago },
+      respostaPerfilTeste(3796774566),
+      { status: 200, dados: [] },
+      {
+        status: 400,
+        dados: {
+          error: 'bad_request',
+          message: 'segredo-nao-gravar APP_USR-123456',
+          cause: [{ code: 2007, description: 'dados pessoais nao gravar' }]
+        }
+      },
+      { status: 200, dados: [] }
+    );
+    await ctx.tratar.varrerReembolsos();
+    const tentativa = ctx.store.docs.get('pagamentos/auto1/tentativas_reembolso/1');
+    assert.equal(tentativa.resultado, 'RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO');
+    assert.equal(tentativa.provedorHttpStatus, 400);
+    assert.equal(tentativa.provedorErroCodigo, 'bad_request');
+    assert.deepEqual(tentativa.provedorCausasCodigos, ['2007']);
+    assert.doesNotMatch(JSON.stringify(tentativa), /segredo-nao-gravar|APP_USR-123456|dados pessoais/);
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.podeTentar, true);
+  } finally { await encerrar(ctx.servidor); }
+});
+
+// ───────────────────────── Operação Real (PRODUCAO — Pix + Split 1:1 + Reembolso API) ─────────────────────────
+
+const TOKEN_MKT_REAL = 'APP_USR-mkt-real-99001122';
+const TOKEN_MOT_REAL = 'APP_USR-mot-real-88001122';
+const respostaClientCredsReal = (extra = {}) => ({
+  status: 200,
+  dados: { access_token: TOKEN_MKT_REAL, token_type: 'bearer', expires_in: 21600, user_id: 9001001, ...extra }
+});
+const respostaPerfilReal = (id = 9002002, extra = {}) => ({
+  status: 200,
+  dados: { id, site_id: 'MLB', tags: ['normal'], status: { site_status: 'active' }, ...extra }
+});
+const respostaOauthReal = (extra = {}) => ({
+  status: 200,
+  dados: {
+    access_token: TOKEN_MOT_REAL,
+    refresh_token: 'TG-refresh-real-1',
+    expires_in: 21600,
+    user_id: 9002002,
+    live_mode: true,
+    ...extra
+  }
+});
+
+function montarProducao({ firestore = criarFirestore(cenario()), bancoOauth = new DatabaseSync(':memory:'), configOauth = {}, configPag = {} } = {}) {
+  return montar({
+    firestore,
+    bancoOauth,
+    configOauth: {
+      ambiente: 'PRODUCAO',
+      clientId: '9999000011112222',
+      clientSecret: 'secret-producao-real',
+      marketplaceProducaoId: '9001001',
+      motoristasTeste: [],
+      marketplacesTeste: [],
+      ...configOauth
+    },
+    configPag: {
+      ambiente: 'PRODUCAO',
+      clientId: '9999000011112222',
+      marketplaceProducaoId: '9001001',
+      splitAtivo: true,
+      metodoSplit: 'PIX',
+      tarifaBp: 99,
+      urlCheckoutSplit: 'init_point',
+      restringirPix: true,
+      reembolsosAtivos: true,
+      testeCompradores: [],
+      testeVendedores: [],
+      testeMarketplaces: [],
+      compradoresSplit: new Map(),
+      ...configPag
+    }
+  });
+}
+
+async function vincularReal(ctx, {
+  tokenOauth = respostaOauthReal(),
+  perfilMkt = respostaPerfilReal(9001001),
+  perfilMot = respostaPerfilReal(9002002),
+  uid = 'mot1'
+} = {}) {
+  ctx.fila.push(respostaClientCredsReal(), perfilMkt);
+  const url = new URL(await ctx.oauth.iniciar(uid));
+  ctx.fila.push(respostaClientCredsReal(), perfilMkt, tokenOauth, perfilMot);
+  return ctx.oauth.concluir('codigo-real-1', url.searchParams.get('state'));
+}
+
+test('producao oauth: vincula motorista real brasileiro, isola de contas de teste e bloqueia test_user ou configuracao contaminada', async () => {
+  const bancoOauth = new DatabaseSync(':memory:');
+  try {
+    // Vínculo prévio em CONTAS_FICTICIAS no mesmo SQLite não é aceito em PRODUCAO.
+    const demo = montarFicticio({ bancoOauth });
+    await vincularFicticio(demo);
+    assert.equal(await demo.oauth.vinculado('mot1'), true);
+
+    const prod = montarProducao({ bancoOauth });
+    assert.equal(await prod.oauth.vinculado('mot1'), false);
+    assert.equal(await prod.oauth.obterContaMotorista('mot1'), null);
+
+    // Vínculo real envia authorization_code sem test_token e grava modo_teste='PRODUCAO'.
+    await vincularReal(prod);
+    const troca = prod.chamadas.find(c => c.corpo?.grant_type === 'authorization_code');
+    assert.equal(troca.corpo.test_token, undefined);
+    assert.equal(await prod.oauth.vinculado('mot1'), true);
+    const conta = await prod.oauth.obterContaMotorista('mot1');
+    assert.equal(conta.modoTeste, 'PRODUCAO');
+    assert.equal(conta.collectorId, '9002002');
+    assert.equal(conta.marketplaceId, '9001001');
+
+    // Bloqueia motorista test_user em PRODUCAO.
+    const comMotTeste = montarProducao();
+    await assert.rejects(
+      () => vincularReal(comMotTeste, { perfilMot: respostaPerfilTeste(9002002) }),
+      erro => erro.codigo === 'conta_ficticia_bloqueada' && erro.status === 403
+    );
+
+    // Bloqueia Marketplace test_user em PRODUCAO.
+    const comMktTeste = montarProducao();
+    comMktTeste.fila.push(respostaClientCredsReal(), respostaPerfilTeste(9001001));
+    await assert.rejects(
+      () => comMktTeste.oauth.iniciar('mot1'),
+      erro => erro.codigo === 'conta_ficticia_bloqueada' && erro.status === 403
+    );
+
+    // Bloqueia token TEST- / live_mode=false em PRODUCAO.
+    const comTokenSandbox = montarProducao();
+    await assert.rejects(
+      () => vincularReal(comTokenSandbox, { tokenOauth: respostaOauthReal({ access_token: 'TEST-nao-permitido', live_mode: false }) }),
+      erro => erro.codigo === 'conta_ficticia_bloqueada' && erro.status === 403
+    );
+
+    // Bloqueia configuração de produção contaminada com IDs de teste.
+    const contaminado = montarProducao({ configOauth: { motoristasTeste: ['3796774566'] } });
+    await assert.rejects(
+      () => contaminado.oauth.iniciar('mot1'),
+      erro => erro.codigo === 'oauth_nao_configurado' && erro.status === 503
+    );
+  } finally { bancoOauth.close(); }
+});
+
+test('producao split Pix: checkout init_point, webhook reconcilia Pix real, reembolso automatico envia X-Render-In-Process-Refunds e confirma apos in_process', async () => {
+  const docs = cenario();
+  docs['caronas/carona1'].valor = 20; // R$ 20,00 base -> taxa 5,00 -> total 25,00 -> tarifa Pix 0,99% = ceil(24,75) = 25c -> mkt 4,75
+  const ctx = montarProducao({ firestore: criarFirestore(docs) });
+  await vincularReal(ctx);
+  ctx.fila.length = 0;
+  ctx.chamadas.length = 0;
+
+  const pref = respostaPreferenciaSplit({
+    collector_id: 9002002,
+    client_id: '9999000011112222',
+    marketplace_fee: 4.75
+  });
+  ctx.fila.push(
+    respostaClientCredsReal(),
+    respostaPerfilReal(9001001),
+    respostaPerfilReal(9002002),
+    pref
+  );
+
+  const base = await iniciar(ctx.servidor);
+  try {
+    const r = await preferencia(base);
+    assert.equal(r.status, 201);
+    const corpo = await r.json();
+    assert.equal(corpo.modoCheckout, 'PRODUCAO_COM_SPLIT');
+    assert.equal(corpo.checkoutUrl, pref.dados.init_point);
+
+    const enviada = ctx.chamadas.find(c => c.url.endsWith('/checkout/preferences'));
+    assert.equal(enviada.headers.Authorization, `Bearer ${TOKEN_MOT_REAL}`);
+    assert.equal(enviada.corpo.items[0].title, 'Carona Hitchhike');
+    assert.equal(enviada.corpo.marketplace_fee, 4.75);
+    assert.equal(enviada.corpo.payment_methods.default_payment_method_id, 'pix');
+    assert.ok(enviada.corpo.payment_methods.excluded_payment_types.some(t => t.id === 'credit_card'));
+    assert.equal(enviada.corpo.notification_url, 'https://exemplo-teste.onrender.com/api/pagamentos/webhook?source_news=webhooks&pid=auto1');
+
+    const pagCriado = ctx.store.docs.get('pagamentos/auto1');
+    assert.equal(pagCriado.ambiente, 'PRODUCAO');
+    assert.equal(pagCriado.splitModoTeste, 'PRODUCAO');
+    assert.equal(pagCriado.splitMetodo, 'PIX');
+    assert.equal(pagCriado.mpPayerId, null);
+
+    // Webhook assinado em PRODUCAO sem ?pid= (ex.: simulador MP ou pagamento fora do Hitchhike) é confirmado com 200 sem consultar API.
+    const semPid = await webhook(base, '123456', null);
+    assert.equal(semPid.status, 200);
+    assert.equal((await semPid.json()).ignorado, 'evento_sem_contexto_split');
+
+    // Webhook reconcilia Pix real (live_mode=true, payment_method_id='pix', comprador real qualquer distinto do motorista/marketplace).
+    const mpPixReal = pagamentoMp({
+      live_mode: true,
+      collector_id: 9002002,
+      payer: { id: 9003003, email: 'passageiro.real@senacsp.edu.br' },
+      transaction_amount: 25,
+      payment_method_id: 'pix',
+      payment_type_id: 'bank_transfer',
+      fee_details: [
+        { type: 'mercadopago_fee', amount: 0.25 },
+        { type: 'application_fee', amount: 4.75 }
+      ],
+      transaction_details: { net_received_amount: 20 }
+    });
+    ctx.fila.push({ status: 200, dados: mpPixReal });
+    assert.equal((await webhook(base, '987654321')).status, 200);
+    const aprovado = ctx.store.docs.get('pagamentos/auto1');
+    assert.equal(aprovado.status, 'APROVADO');
+    assert.equal(aprovado.reconciliacao, 'CONFERIDA');
+    assert.equal(aprovado.divergenciaFinanceira, false);
+    assert.equal(aprovado.liquidoMotoristaCentavos, 2000);
+    assert.equal(aprovado.comissaoRealCentavos, 475);
+
+    // Cancelamento da carona dispara reembolso automático com X-Render-In-Process-Refunds: true.
+    // 1a varredura: contingência Pix retorna 201 in_process -> REEMBOLSO_EM_PROCESSAMENTO.
+    const carona = ctx.store.docs.get('caronas/carona1');
+    carona.status = 'CANCELADA';
+    Object.assign(aprovado, agendarReembolso(aprovado, carona, new Date(ctx.relogio.t)));
+    const refundEmProc = { id: 778899, payment_id: 987654321, amount: 25, status: 'in_process' };
+    ctx.fila.push(
+      { status: 200, dados: mpPixReal },
+      respostaPerfilReal(9002002),
+      { status: 200, dados: [] },
+      { status: 201, dados: refundEmProc },
+      { status: 200, dados: [refundEmProc] }
+    );
+    await ctx.tratar.varrerReembolsos();
+    const postRefund = ctx.chamadas.find(c => c.metodo === 'POST' && c.url.endsWith('/v1/payments/987654321/refunds'));
+    assert.ok(postRefund);
+    assert.equal(postRefund.headers.Authorization, `Bearer ${TOKEN_MOT_REAL}`);
+    assert.equal(postRefund.headers['X-Render-In-Process-Refunds'], 'true');
+    assert.ok(postRefund.headers['X-Idempotency-Key']);
+    assert.equal(ctx.store.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSO_EM_PROCESSAMENTO');
+
+    // 2a varredura (após 2 min): GET /refunds confirma approved -> REEMBOLSADO sem reenviar POST.
+    ctx.relogio.t += 3 * 60_000;
+    const refundAprovado = { id: 778899, payment_id: 987654321, amount: 25, status: 'approved' };
+    ctx.fila.push(
+      { status: 200, dados: { ...mpPixReal, status: 'refunded' } },
+      respostaPerfilReal(9002002),
+      { status: 200, dados: [refundAprovado] }
+    );
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(ctx.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds')).length, 1);
+    const final = ctx.store.docs.get('pagamentos/auto1').reembolso;
+    assert.equal(final.status, 'REEMBOLSADO');
+    assert.equal(final.operacaoId, '778899');
+    assert.equal(final.valorDevolvidoCentavos, 2500);
+  } finally { await encerrar(ctx.servidor); }
+});
+
+test('produção bloqueada impede criação e retomada antes de consultar o provedor ou alterar registros', async () => {
+  for (const comPreferencia of [false, true]) {
+    const docs = cenario();
+    if (comPreferencia) docs['pagamentos/auto1'] = {
+      id: 'auto1', ambiente: 'PRODUCAO', status: 'PREFERENCIA_CRIADA',
+      caronaId: 'carona1', solicitacaoId: 'carona1_pass1', passageiroUid: 'pass1',
+      motoristaUid: 'mot1', mpPreferenceId: 'pref-existente', split: true,
+      checkoutVenceEm: new Date(T0 + 600_000)
+    };
+    const ctx = montarProducao({ firestore: criarFirestore(docs), configPag: { splitAtivo: false } });
+    const antes = structuredClone([...ctx.store.docs]);
+    const base = await iniciar(ctx.servidor);
+    try {
+      const resposta = await preferencia(base);
+      assert.equal(resposta.status, 503);
+      assert.match((await resposta.json()).error, /cobranças reais estão bloqueadas/);
+      assert.equal(ctx.chamadas.length, 0);
+      assert.deepEqual([...ctx.store.docs], antes);
+    } finally { await encerrar(ctx.servidor); }
+  }
+});
+
+test('producao split Pix: bloqueia meio nao-Pix, comprador @testuser.com, configuracao com IDs de teste e isolamento cruzado', async () => {
+  // 1. Bloqueia criação em PRODUCAO com qualquer configuração de teste presente ou meio diferente de PIX.
+  for (const cfgInvalida of [
+    { testeCompradores: ['3797087942'] },
+    { testeVendedores: ['3797087920'] },
+    { testeMarketplaces: ['3887138532'] },
+    { compradoresSplit: new Map([['pass1', '3797087942']]) },
+    { metodoSplit: 'SALDO', tarifaSaldoBp: 500 },
+    { urlCheckoutSplit: 'sandbox_init_point' },
+    { splitAtivo: false }
+  ]) {
+    const ctx = montarProducao({ configPag: cfgInvalida });
+    const base = await iniciar(ctx.servidor);
+    try {
+      assert.equal((await preferencia(base)).status, 503);
+      assert.equal(ctx.chamadas.length, 0);
+    } finally { await encerrar(ctx.servidor); }
+  }
+
+  // 2. Pagamento com account_money (não-Pix) ou comprador @testuser.com em PRODUCAO vira DIVERGENTE.
+  for (const extraMp of [
+    { payment_method_id: 'account_money', payment_type_id: 'account_money' },
+    { payer: { id: 9003003, email: 'test_user_123@testuser.com' } },
+    { live_mode: false },
+    { payer: { id: 9001001, email: 'mkt@real.com' } } // comprador igual ao Marketplace
+  ]) {
+    const ctx = montarProducao();
+    await vincularReal(ctx);
+    ctx.fila.length = 0;
+    ctx.fila.push(
+      respostaClientCredsReal(),
+      respostaPerfilReal(9001001),
+      respostaPerfilReal(9002002),
+      respostaPreferenciaSplit({ collector_id: 9002002, client_id: '9999000011112222', marketplace_fee: 4.75 })
+    );
+    const base = await iniciar(ctx.servidor);
+    try {
+      assert.equal((await preferencia(base)).status, 201);
+      ctx.fila.push({
+        status: 200,
+        dados: pagamentoMp({
+          live_mode: true,
+          collector_id: 9002002,
+          payer: { id: 9003003, email: 'ok@real.com' },
+          transaction_amount: 25,
+          payment_method_id: 'pix',
+          fee_details: [{ type: 'mercadopago_fee', amount: 0.25 }, { type: 'application_fee', amount: 4.75 }],
+          transaction_details: { net_received_amount: 20 },
+          ...extraMp
+        })
+      });
+      await webhook(base, '987654321');
+      assert.equal(ctx.store.docs.get('pagamentos/auto1').status, 'DIVERGENTE');
+    } finally { await encerrar(ctx.servidor); }
   }
 });

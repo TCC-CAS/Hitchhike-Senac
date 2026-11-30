@@ -1,7 +1,9 @@
 
 import assert from 'node:assert/strict';
 import test, { before, after, beforeEach } from 'node:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { scryptSync } from 'node:crypto';
 import { deleteApp, initializeApp } from 'firebase-admin/app';
@@ -576,6 +578,8 @@ test('Jornada A/E: carona gratuita, avaliações e denúncia privada até o pare
   const jornada = await subirJornada(db, agora);
   const { api } = jornada;
   let painel, sqlite, limparProvedor;
+  const pastaSqlite = mkdtempSync(join(tmpdir(), 'hitchhike-emulador-'));
+  const dbPathAnterior = process.env.DB_PATH;
   try {
     const c = await solicitarEmulador(db, 'gratuita', 0, ['passageiro']);
     agora.setTime(c.data().dataHoraSaida.toMillis() - 15 * 60_000);
@@ -602,7 +606,8 @@ test('Jornada A/E: carona gratuita, avaliações e denúncia privada até o pare
     const rep = (await api('motorista', 'reputacao/minha'));
     assert.deepEqual([rep.media, rep.quantidade, rep.viagens], [5, 1, 1]);
 
-    process.env.DB_PATH = ':memory:';
+    // db.js normaliza caminhos; use um arquivo temporário válido também no Windows.
+    process.env.DB_PATH = join(pastaSqlite, 'painel.sqlite');
     ({ server: painel } = await import('../server.js'));
     ({ db: sqlite } = await import('../db.js'));
     const { definirProvedorParaTeste } = await import('../firebaseMotoristas.js');
@@ -642,6 +647,9 @@ test('Jornada A/E: carona gratuita, avaliações e denúncia privada até o pare
     if (painel?.listening) await new Promise(resolve => painel.close(resolve));
     limparProvedor?.();
     sqlite?.close();
+    if (dbPathAnterior === undefined) delete process.env.DB_PATH;
+    else process.env.DB_PATH = dbPathAnterior;
+    rmSync(pastaSqlite, { recursive: true, force: true });
     await jornada.fechar();
     await deleteApp(app);
   }

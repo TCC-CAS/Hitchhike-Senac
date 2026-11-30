@@ -38,6 +38,24 @@ android {
                 "proguard-rules.pro"
             )
         }
+        // APK separado para o backend real. Não modifica a variante debug da demonstração.
+        create("producao") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            buildConfigField(
+                "String",
+                "PAGAMENTOS_BASE_URL",
+                "\"https://hitchhike-producao-production.up.railway.app\""
+            )
+        }
+        // Entrega acadêmica: Firebase original e backend de demonstração validado.
+        create("apresentacao") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            buildConfigField("String", "PAGAMENTOS_BASE_URL", "\"https://hitchihikeadm.up.railway.app\"")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11

@@ -511,7 +511,9 @@ export function criarServicoCaronas(deps = {}) {
           const bloqueante = pagamentoQueBloqueiaCheckout(proprios);
           const exibido = bloqueante || proprios.sort((a, b) => (millis(b.criadoEm) ?? 0) - (millis(a.criadoEm) ?? 0))[0];
           if (exibido) pagamento = { id: exibido.id, status: statusPagamentoExibicao(exibido, agora),
-            modoCheckout: exibido.split === true ? 'TESTE_COM_SPLIT' : 'TESTE_SEM_SPLIT',
+            modoCheckout: exibido.ambiente === 'PRODUCAO'
+              ? 'PRODUCAO_COM_SPLIT'
+              : (exibido.split === true ? 'TESTE_COM_SPLIT' : 'TESTE_SEM_SPLIT'),
             ...(exibido.reembolso ? { reembolso: reembolsoPublico(exibido.reembolso) } : {}) };
           podePagar = aceito && (!bloqueante || preferenciaSemCobranca(bloqueante)) && caronaAceitaPagamento(carona, agora);
         }
@@ -767,7 +769,13 @@ export function criarTratadorCaronas(deps = {}) {
   const tratador = async function tratarCaronas(req, res, url) {
     const caminho = url.pathname;
     const rota = ROTAS.map(([re, metodo, fn]) => [re.exec(caminho), metodo, fn]).find(([m]) => m);
-    if (!rota) return false;
+    if (!rota) {
+      if (caminho.startsWith('/api/caronas/') || caminho === '/api/avaliacoes' || caminho.startsWith('/api/reputacao/')) {
+        json(res, 404, { error: 'Rota não encontrada.', codigo: 'NAO_ENCONTRADA' });
+        return true;
+      }
+      return false;
+    }
     try {
       const [m, metodo, fn] = rota;
       if (req.method !== metodo) falhar(405, 'METODO', 'Método não permitido.');

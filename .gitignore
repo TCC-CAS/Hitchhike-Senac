@@ -19,6 +19,7 @@ local.properties
 
 # Firebase
 /app/google-services.json
+/app/src/**/google-services.json
 
 # Documento do TCC
 /app/TCC2_Entrega.docx
@@ -29,6 +30,10 @@ local.properties
 
 # Kotlin cache
 /.kotlin/
+
+# Artefatos locais de entrega, backups e logs de validação
+/entrega/
+/data/
 
 # Kotlin cache
 /.kotlin/

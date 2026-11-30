@@ -10,7 +10,14 @@ export const CATEGORIAS_DENUNCIA = {
   VEICULO: 'Divergência nos dados do veículo',
   PAGAMENTO: 'Problemas com pagamento',
   FRAUDE: 'Suspeita de fraude',
-  OUTROS: 'Outros'
+  OUTROS: 'Outros',
+  VEICULO_DIFERENTE: 'Veículo diferente do cadastrado',
+  MOTORISTA_DIFERENTE: 'Motorista diferente do cadastrado',
+  COBRANCA_INDEVIDA: 'Cobrança indevida',
+  ASSEDIO_DESRESPEITO: 'Assédio ou desrespeito',
+  ATRASO: 'Atraso excessivo',
+  DANOS_SUJEIRA: 'Danos ou sujeira no veículo',
+  REGRAS_CARONA: 'Desrespeito às regras da carona'
 };
 const ESTADOS = ['PENDENTE', 'EM_ANALISE', 'RESOLVIDA', 'ARQUIVADA'];
 const ID = /^[A-Za-z0-9_-]{1,128}$/;

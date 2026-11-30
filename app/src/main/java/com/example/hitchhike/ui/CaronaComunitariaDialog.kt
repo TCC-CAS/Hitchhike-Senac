@@ -16,22 +16,31 @@ import com.example.hitchhike.data.CaronasBackendRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
-object CaronaComunitariaDialog {
-    private val categorias = listOf(
-        "COMPORTAMENTO", "ASSEDIO", "DIRECAO", "AUSENCIA", "VEICULO", "PAGAMENTO", "FRAUDE", "OUTROS"
+internal fun categoriasDenuncia(alvoUid: String, motoristaUid: String): List<String> =
+    if (alvoUid == motoristaUid) listOf(
+        "DIRECAO", "VEICULO_DIFERENTE", "MOTORISTA_DIFERENTE", "COBRANCA_INDEVIDA",
+        "ASSEDIO_DESRESPEITO", "ATRASO", "OUTROS"
+    ) else listOf(
+        "COMPORTAMENTO", "AUSENCIA", "DANOS_SUJEIRA", "REGRAS_CARONA",
+        "ASSEDIO_DESRESPEITO", "ATRASO", "OUTROS"
     )
 
-    fun denunciar(context: Context, scope: CoroutineScope, backend: CaronasBackendRepository, caronaId: String, alvos: List<AlvoDenuncia>) {
-        if (alvos.size == 1) formulario(context, scope, backend, caronaId, alvos.single())
+object CaronaComunitariaDialog {
+
+    fun denunciar(context: Context, scope: CoroutineScope, backend: CaronasBackendRepository, caronaId: String, alvos: List<AlvoDenuncia>, motoristaUid: String) {
+        if (alvos.size == 1) formulario(context, scope, backend, caronaId, alvos.single(), motoristaUid)
         else if (alvos.isNotEmpty()) AlertDialog.Builder(context)
             .setTitle(R.string.denuncia_escolher_participante)
-            .setItems(alvos.map { it.nome }.toTypedArray()) { _, i -> formulario(context, scope, backend, caronaId, alvos[i]) }
+            .setItems(alvos.map { it.nome }.toTypedArray()) { _, i -> formulario(context, scope, backend, caronaId, alvos[i], motoristaUid) }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun formulario(context: Context, scope: CoroutineScope, backend: CaronasBackendRepository, caronaId: String, alvo: AlvoDenuncia) {
-        val opcoes = context.resources.getStringArray(R.array.denuncia_categorias)
+    private fun formulario(context: Context, scope: CoroutineScope, backend: CaronasBackendRepository, caronaId: String, alvo: AlvoDenuncia, motoristaUid: String) {
+        val categorias = categoriasDenuncia(alvo.uid, motoristaUid)
+        val opcoes = context.resources.getStringArray(
+            if (alvo.uid == motoristaUid) R.array.denuncia_motivos_motorista else R.array.denuncia_motivos_passageiro
+        )
         var indiceCategoria = -1
         val descricao = EditText(context).apply {
             hint = context.getString(R.string.denuncia_descricao)

@@ -1,7 +1,21 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-const path = process.env.DB_PATH || resolve('data/admin.sqlite');
+import { existsSync, mkdirSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+const path = resolve(process.env.DB_PATH || 'data/admin.sqlite');
+if (process.env.RAILWAY_PROJECT_ID) {
+  const mount = process.env.RAILWAY_VOLUME_MOUNT_PATH;
+  if (!mount || !existsSync(mount)) throw new Error('O volume persistente do Railway precisa estar montado.');
+  const storage = resolve(process.env.CNH_STORAGE_DIR || 'data/cnh_pdfs');
+  for (const location of [path, storage]) {
+    const entry = relative(resolve(mount), location);
+    if (!entry || entry === '..' || entry.startsWith('..' + sep) || isAbsolute(entry)) {
+      throw new Error('DB_PATH e CNH_STORAGE_DIR precisam ficar dentro do volume persistente.');
+    }
+  }
+  if (process.env.HITCHHIKE_REQUIRE_RESTORED_DB === 'true' && !existsSync(path)) {
+    throw new Error('O banco migrado precisa estar presente no volume antes do início.');
+  }
+}
 mkdirSync(dirname(path), { recursive: true });
 export const db = new DatabaseSync(path);
 db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;

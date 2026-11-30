@@ -10,7 +10,7 @@ export function meiosDoSplit(metodo) {
   const permitido = { PIX: 'bank_transfer', CARTAO: 'credit_card', SALDO: 'account_money' }[metodo];
   return {
     excluded_payment_types: TIPOS.filter(id => id !== permitido).map(id => ({ id })),
-    ...(metodo === 'CARTAO' ? { installments: 1 } : {}),
+    ...(metodo === 'CARTAO' ? { installments: 1, default_installments: 1 } : {}),
     ...(metodo === 'PIX' ? { default_payment_method_id: 'pix' } : {})
   };
 }
@@ -89,4 +89,39 @@ export function conferirRepasse(mp, baseCentavos, comissaoEsperadaCentavos) {
     liquidoMotoristaCentavos: liquido,
     diferencaMotoristaCentavos: diferenca
   };
+}
+
+/**
+ * Confirma exclusivamente a sobra de +1 centavo a favor do motorista quando decorrente do
+ * arredondamento para cima da tarifa estimada (com o Mercado Pago cobrando 1 centavo a menos),
+ * mantendo a comissão exata e a soma integral igual ao total pago.
+ */
+export function sobraArredondamentoTarifa(repasse, {
+  baseCentavos,
+  totalCentavos,
+  marketplaceFeeCentavos,
+  tarifaEstimadaCentavos,
+  tarifaEstimadaBp
+} = {}) {
+  const inteiros = [
+    repasse?.liquidoMotoristaCentavos,
+    repasse?.tarifaRealCentavos,
+    repasse?.comissaoRealCentavos,
+    repasse?.diferencaMotoristaCentavos,
+    baseCentavos,
+    totalCentavos,
+    marketplaceFeeCentavos,
+    tarifaEstimadaCentavos
+  ].every(v => Number.isSafeInteger(v));
+  if (!inteiros) return false;
+  if (Number.isSafeInteger(tarifaEstimadaBp) && (totalCentavos * tarifaEstimadaBp) % 10000 === 0) {
+    return false;
+  }
+  return repasse.diferencaMotoristaCentavos === 1
+    && repasse.liquidoMotoristaCentavos === baseCentavos + 1
+    && repasse.tarifaRealCentavos >= 0
+    && repasse.tarifaRealCentavos === tarifaEstimadaCentavos - 1
+    && repasse.comissaoRealCentavos >= 0
+    && repasse.comissaoRealCentavos === marketplaceFeeCentavos
+    && repasse.liquidoMotoristaCentavos + repasse.tarifaRealCentavos + repasse.comissaoRealCentavos === totalCentavos;
 }

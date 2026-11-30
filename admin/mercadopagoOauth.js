@@ -8,9 +8,11 @@ const MP_AUTH = 'https://auth.mercadopago.com.br/authorization';
 const VALIDADE_STATE_MS = 10 * 60 * 1000;
 const MARGEM_RENOVACAO_MS = 5 * 60 * 1000;
 const ID_MP = /^[1-9]\d{0,19}$/;
+const AMBIENTES = ['TESTE', 'PRODUCAO'];
+const MODOS_TESTE = ['SANDBOX', 'CONTAS_FICTICIAS'];
 const ERROS = {
   metodo_invalido: [405, 'Método não permitido.'],
-  oauth_nao_configurado: [503, 'O vínculo de teste ainda não está configurado no servidor.'],
+  oauth_nao_configurado: [503, 'O vínculo com o Mercado Pago ainda não está configurado no servidor.'],
   codigo_invalido: [400, 'O Mercado Pago não enviou um código válido. Inicie novamente pelo aplicativo.'],
   state_invalido: [400, 'O retorno da autorização é inválido. Inicie novamente pelo aplicativo.'],
   state_expirado: [400, 'A autorização expirou. Inicie novamente pelo aplicativo.'],
@@ -19,9 +21,11 @@ const ERROS = {
   autorizacao_recusada: [400, 'O Mercado Pago recusou a autorização. Inicie novamente pelo aplicativo.'],
   concessao_invalida: [400, 'O Mercado Pago recusou o código ou a configuração de retorno. Inicie novamente pelo aplicativo.'],
   cliente_recusado: [502, 'O Mercado Pago recusou a configuração OAuth do servidor. Procure o suporte.'],
-  producao_bloqueada: [403, 'O Mercado Pago não confirmou credenciais de sandbox. Use uma conta de motorista de teste autorizada.'],
-  conta_nao_autorizada: [403, 'Esta conta do Mercado Pago não está autorizada para o vínculo de teste.'],
-  identidade_nao_confirmada: [502, 'Não foi possível confirmar a identidade da conta de teste no Mercado Pago.'],
+  producao_bloqueada: [403, 'O Mercado Pago não confirmou credenciais de teste autorizadas. Use uma conta de motorista de teste autorizada.'],
+  conta_ficticia_bloqueada: [403, 'Contas de teste não são permitidas em produção. Vincule uma conta real brasileira do Mercado Pago.'],
+  marketplace_nao_confirmado: [403, 'O Mercado Pago não confirmou a conta Marketplace autorizada para esta aplicação.'],
+  conta_nao_autorizada: [403, 'Esta conta do Mercado Pago não está autorizada para o vínculo.'],
+  identidade_nao_confirmada: [502, 'Não foi possível confirmar a identidade da conta no Mercado Pago.'],
   resposta_invalida: [502, 'O Mercado Pago retornou credenciais incompletas. Tente novamente pelo aplicativo.'],
   mp_indisponivel: [502, 'O Mercado Pago está temporariamente indisponível. Volte ao aplicativo e tente novamente.'],
   erro_interno: [500, 'Não foi possível salvar o vínculo. Tente novamente pelo aplicativo.']
@@ -79,14 +83,44 @@ export function decifrar(registro, chave) {
   return Buffer.concat([decifra.update(Buffer.from(dados, 'base64')), decifra.final()]).toString('utf8');
 }
 
+/** Credencial interna emitida somente após verificar o grant, a lista autorizada e o titular. */
+export function contaOAuthTesteVerificada(conta) {
+  return conta?.sandboxVerificado === true && Boolean(idMp(conta.collectorId))
+    && typeof conta.accessToken === 'string' && conta.accessToken.trim().length > 0;
+}
+
+/** Credencial interna emitida somente no modo CONTAS_FICTICIAS com Marketplace e aplicação confirmados. */
+export function contaOAuthFicticiaVerificada(conta) {
+  return contaOAuthTesteVerificada(conta)
+    && conta.modoTeste === 'CONTAS_FICTICIAS'
+    && Boolean(idMp(conta.marketplaceId))
+    && conta.marketplaceId !== conta.collectorId
+    && typeof conta.clientId === 'string' && conta.clientId.trim().length > 0;
+}
+
+/** Credencial interna emitida somente em PRODUCAO com conta real brasileira e Marketplace real confirmados. */
+export function contaOAuthRealVerificada(conta) {
+  return conta?.sandboxVerificado === true
+    && conta.modoTeste === 'PRODUCAO'
+    && Boolean(idMp(conta.collectorId))
+    && Boolean(idMp(conta.marketplaceId))
+    && conta.marketplaceId !== conta.collectorId
+    && typeof conta.clientId === 'string' && conta.clientId.trim().length > 0
+    && typeof conta.accessToken === 'string' && conta.accessToken.startsWith('APP_USR-');
+}
+
 export function criarOauthMercadoPago(deps = {}) {
   const d = {
     config: () => ({
+      ambiente: (process.env.MERCADOPAGO_AMBIENTE || 'TESTE').trim().toUpperCase(),
       clientId: process.env.MERCADOPAGO_CLIENT_ID || '',
       clientSecret: process.env.MERCADOPAGO_CLIENT_SECRET || '',
       redirectUri: process.env.MERCADOPAGO_REDIRECT_URI || '',
       chave: lerChaveCifra(process.env.MERCADOPAGO_TOKEN_KEY || ''),
-      motoristasTeste: idsMotoristas(process.env.MERCADOPAGO_OAUTH_TEST_DRIVER_IDS)
+      motoristasTeste: idsMotoristas(process.env.MERCADOPAGO_OAUTH_TEST_DRIVER_IDS),
+      modoTeste: process.env.MERCADOPAGO_OAUTH_TEST_MODE || 'SANDBOX',
+      marketplacesTeste: idsMotoristas(process.env.MERCADOPAGO_TEST_MARKETPLACE_IDS),
+      marketplaceProducaoId: idMp(process.env.MERCADOPAGO_MARKETPLACE_ID || '')
     }),
     fetch: (...args) => globalThis.fetch(...args),
     agora: () => new Date(),
@@ -121,6 +155,15 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
           if (!camposConta.some(c => c.name === 'sandbox_verificado')) {
             conexao.exec('ALTER TABLE mp_contas ADD COLUMN sandbox_verificado INTEGER NOT NULL DEFAULT 0');
           }
+          if (!camposConta.some(c => c.name === 'client_id')) {
+            conexao.exec('ALTER TABLE mp_contas ADD COLUMN client_id TEXT');
+          }
+          if (!camposConta.some(c => c.name === 'modo_teste')) {
+            conexao.exec('ALTER TABLE mp_contas ADD COLUMN modo_teste TEXT');
+          }
+          if (!camposConta.some(c => c.name === 'marketplace_id')) {
+            conexao.exec('ALTER TABLE mp_contas ADD COLUMN marketplace_id TEXT');
+          }
           const camposState = conexao.prepare('PRAGMA table_info(mp_oauth_states)').all();
           if (!camposState.some(c => c.name === 'codigo_hash')) conexao.exec('ALTER TABLE mp_oauth_states ADD COLUMN codigo_hash TEXT');
           if (!camposState.some(c => c.name === 'resultado')) conexao.exec('ALTER TABLE mp_oauth_states ADD COLUMN resultado TEXT');
@@ -133,10 +176,26 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
 
   function configuracao() {
     const c = d.config();
-    if (!c.clientId || !c.clientSecret || !/^https:\/\/[^\s]+$/.test(c.redirectUri) || !c.chave || !c.motoristasTeste?.length) {
+    const ambiente = (c.ambiente || 'TESTE').trim().toUpperCase();
+    if (!AMBIENTES.includes(ambiente)) falhar('oauth_nao_configurado');
+    const marketplacesTeste = Array.isArray(c.marketplacesTeste) ? c.marketplacesTeste : [];
+    const motoristasTeste = Array.isArray(c.motoristasTeste) ? c.motoristasTeste : [];
+    const marketplaceProducaoId = c.marketplaceProducaoId ? idMp(c.marketplaceProducaoId) : null;
+    if (c.marketplaceProducaoId && !marketplaceProducaoId) falhar('oauth_nao_configurado');
+    if (!c.clientId || !c.clientSecret || !/^https:\/\/[^\s]+$/.test(c.redirectUri) || !c.chave) {
       falhar('oauth_nao_configurado');
     }
-    return c;
+    if (ambiente === 'PRODUCAO') {
+      // Em produção, rejeita configuração se houver listas de contas fictícias presentes.
+      if (motoristasTeste.length || marketplacesTeste.length) falhar('oauth_nao_configurado');
+      return { ...c, ambiente, modoTeste: 'PRODUCAO', motoristasTeste: [], marketplacesTeste: [], marketplaceProducaoId };
+    }
+    const modoTeste = c.modoTeste === undefined || c.modoTeste === '' ? 'SANDBOX' : c.modoTeste;
+    if (!motoristasTeste.length || !MODOS_TESTE.includes(modoTeste)
+      || (modoTeste === 'CONTAS_FICTICIAS' && !marketplacesTeste.length)) {
+      falhar('oauth_nao_configurado');
+    }
+    return { ...c, ambiente, modoTeste, motoristasTeste, marketplacesTeste, marketplaceProducaoId: null };
   }
 
   async function consultarMp(caminho, opcoes) {
@@ -152,7 +211,81 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
     return { ok: resposta.ok, dados };
   }
 
-  async function chamarToken(corpo, c, contaEsperada = null) {
+  function perfilTesteBrasileiro(perfil) {
+    return perfil?.site_id === 'MLB' && Array.isArray(perfil?.tags) && perfil.tags.includes('test_user');
+  }
+
+  function perfilRealBrasileiro(perfil) {
+    const statusOk = !perfil?.status?.site_status || perfil.status.site_status === 'active';
+    return perfil?.site_id === 'MLB'
+      && statusOk
+      && (!Array.isArray(perfil?.tags) || !perfil.tags.includes('test_user'));
+  }
+
+  async function obterMarketplaceAplicacao(c) {
+    const token = await consultarMp('/oauth/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'client_credentials',
+        client_id: c.clientId,
+        client_secret: c.clientSecret
+      })
+    });
+    if (!token.ok) {
+      if (['invalid_client', 'unauthorized_client'].includes(token.dados?.error)) falhar('cliente_recusado');
+      falhar('marketplace_nao_confirmado');
+    }
+    if (typeof token.dados?.access_token !== 'string' || !token.dados.access_token.startsWith('APP_USR-')) {
+      falhar('marketplace_nao_confirmado');
+    }
+    const tokenUserId = token.dados.user_id !== undefined && token.dados.user_id !== null
+      ? idMp(token.dados.user_id) : null;
+    if (token.dados.user_id !== undefined && token.dados.user_id !== null && !tokenUserId) {
+      falhar('marketplace_nao_confirmado');
+    }
+    const perfil = await consultarMp('/users/me', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token.dados.access_token}`, Accept: 'application/json' }
+    });
+    const marketplaceId = idMp(perfil.dados?.id);
+    if (!perfil.ok || !marketplaceId || (tokenUserId && tokenUserId !== marketplaceId)) {
+      falhar('marketplace_nao_confirmado');
+    }
+    return { marketplaceId, perfil: perfil.dados };
+  }
+
+  /** Confirma via Client Credentials + /users/me que a aplicação pertence a uma conta Marketplace fictícia autorizada. */
+  async function confirmarMarketplaceFicticio(c = configuracao()) {
+    if (c.ambiente !== 'TESTE' || c.modoTeste !== 'CONTAS_FICTICIAS' || !c.marketplacesTeste.length) {
+      falhar('oauth_nao_configurado');
+    }
+    const { marketplaceId, perfil } = await obterMarketplaceAplicacao(c);
+    if (!perfilTesteBrasileiro(perfil) || !c.marketplacesTeste.includes(marketplaceId)) {
+      falhar('marketplace_nao_confirmado');
+    }
+    return { marketplaceId, clientId: c.clientId };
+  }
+
+  /** Confirma via Client Credentials + /users/me que a aplicação pertence a uma conta Marketplace REAL brasileira (nunca test_user). */
+  async function confirmarMarketplaceReal(c = configuracao()) {
+    if (c.ambiente !== 'PRODUCAO') falhar('oauth_nao_configurado');
+    const { marketplaceId, perfil } = await obterMarketplaceAplicacao(c);
+    if (!perfilRealBrasileiro(perfil)) falhar('conta_ficticia_bloqueada');
+    if (c.marketplaceProducaoId && marketplaceId !== c.marketplaceProducaoId) {
+      falhar('marketplace_nao_confirmado');
+    }
+    return { marketplaceId, clientId: c.clientId };
+  }
+
+  async function chamarToken(corpo, c, contaEsperada = null, marketplaceEsperado = null) {
+    const modoProducao = c.ambiente === 'PRODUCAO';
+    const modoFicticio = !modoProducao && c.modoTeste === 'CONTAS_FICTICIAS';
+    const marketplace = modoProducao ? await confirmarMarketplaceReal(c)
+      : modoFicticio ? await confirmarMarketplaceFicticio(c) : null;
+    if (marketplaceEsperado && marketplace?.marketplaceId !== marketplaceEsperado) {
+      falhar('marketplace_nao_confirmado');
+    }
     const { ok, dados } = await consultarMp('/oauth/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -163,9 +296,18 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
       if (['invalid_client', 'unauthorized_client'].includes(dados?.error)) falhar('cliente_recusado');
       falhar('autorizacao_recusada');
     }
-    const tokenSandbox = typeof dados?.access_token === 'string' && dados.access_token.startsWith('TEST-');
-    const sandboxConfirmado = dados?.live_mode === false || (dados?.live_mode === undefined && tokenSandbox);
-    if (!sandboxConfirmado) falhar('producao_bloqueada');
+    if (modoProducao) {
+      const tokenAppUsr = typeof dados?.access_token === 'string' && dados.access_token.startsWith('APP_USR-');
+      if (!tokenAppUsr || dados?.live_mode === false) falhar('conta_ficticia_bloqueada');
+    } else if (modoFicticio) {
+      const tokenAppUsr = typeof dados?.access_token === 'string' && dados.access_token.startsWith('APP_USR-');
+      const liveModeValido = dados?.live_mode === undefined || typeof dados?.live_mode === 'boolean';
+      if (!tokenAppUsr || !liveModeValido) falhar('producao_bloqueada');
+    } else {
+      const tokenSandbox = typeof dados?.access_token === 'string' && dados.access_token.startsWith('TEST-');
+      const sandboxConfirmado = dados?.live_mode === false || (dados?.live_mode === undefined && tokenSandbox);
+      if (!sandboxConfirmado) falhar('producao_bloqueada');
+    }
     if (typeof dados.access_token !== 'string' || !dados.access_token.trim() ||
         typeof dados.refresh_token !== 'string' || !dados.refresh_token.trim() ||
         !Number.isSafeInteger(dados.expires_in) || dados.expires_in <= 0 ||
@@ -173,17 +315,29 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
       falhar('resposta_invalida');
     }
     const collectorId = idMp(dados.user_id);
-    if (!collectorId || !c.motoristasTeste.includes(collectorId)) falhar('conta_nao_autorizada');
+    if (!collectorId) falhar('conta_nao_autorizada');
+    if (!modoProducao && !c.motoristasTeste.includes(collectorId)) falhar('conta_nao_autorizada');
+    if (marketplace && collectorId === marketplace.marketplaceId) falhar('conta_nao_autorizada');
     if (contaEsperada && contaEsperada !== collectorId) falhar('identidade_nao_confirmada');
     const perfil = await consultarMp('/users/me', {
       method: 'GET', headers: { Authorization: `Bearer ${dados.access_token}`, Accept: 'application/json' }
     });
     if (!perfil.ok || idMp(perfil.dados?.id) !== collectorId) falhar('identidade_nao_confirmada');
-    return { ...dados, collectorId };
+    if (modoProducao && !perfilRealBrasileiro(perfil.dados)) falhar('conta_ficticia_bloqueada');
+    if (modoFicticio && !perfilTesteBrasileiro(perfil.dados)) falhar('producao_bloqueada');
+    return {
+      ...dados,
+      collectorId,
+      modoTeste: modoProducao ? 'PRODUCAO' : c.modoTeste,
+      marketplaceId: marketplace?.marketplaceId ?? null,
+      clientId: c.clientId
+    };
   }
 
   async function iniciar(uid) {
     const c = configuracao();
+    if (c.ambiente === 'PRODUCAO') await confirmarMarketplaceReal(c);
+    else if (c.modoTeste === 'CONTAS_FICTICIAS') await confirmarMarketplaceFicticio(c);
     const conexao = await sqlite();
     const agora = d.agora().getTime();
     conexao.prepare('DELETE FROM mp_oauth_states WHERE expira <= ?').run(agora);
@@ -225,7 +379,7 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
         client_secret: c.clientSecret,
         code,
         redirect_uri: c.redirectUri,
-        test_token: 'true'
+        ...(c.modoTeste === 'SANDBOX' ? { test_token: 'true' } : {})
       }, c);
       const expiraEm = agora + dados.expires_in * 1000;
       if (expiraEm <= d.agora().getTime()) falhar('resposta_invalida');
@@ -233,10 +387,12 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
         const alterado = conexao.prepare(`UPDATE mp_oauth_states SET resultado = 'concluido'
           WHERE hash = ? AND resultado = 'processando'`).run(hash);
         if (!alterado.changes) falhar('state_expirado');
-        conexao.prepare(`INSERT INTO mp_contas(uid,collector_id,access_cifrado,refresh_cifrado,expira_em,atualizado_em,sandbox_verificado) VALUES(?,?,?,?,?,?,1)
+        conexao.prepare(`INSERT INTO mp_contas(uid,collector_id,access_cifrado,refresh_cifrado,expira_em,atualizado_em,sandbox_verificado,client_id,modo_teste,marketplace_id) VALUES(?,?,?,?,?,?,1,?,?,?)
           ON CONFLICT(uid) DO UPDATE SET collector_id=excluded.collector_id, access_cifrado=excluded.access_cifrado,
-          refresh_cifrado=excluded.refresh_cifrado, expira_em=excluded.expira_em, atualizado_em=excluded.atualizado_em, sandbox_verificado=1`)
-          .run(registro.uid, dados.collectorId, cifrar(dados.access_token, c.chave), cifrar(dados.refresh_token, c.chave), expiraEm, d.agora().toISOString());
+          refresh_cifrado=excluded.refresh_cifrado, expira_em=excluded.expira_em, atualizado_em=excluded.atualizado_em,
+          sandbox_verificado=1, client_id=excluded.client_id, modo_teste=excluded.modo_teste, marketplace_id=excluded.marketplace_id`)
+          .run(registro.uid, dados.collectorId, cifrar(dados.access_token, c.chave), cifrar(dados.refresh_token, c.chave),
+            expiraEm, d.agora().toISOString(), dados.clientId, dados.modoTeste, dados.marketplaceId);
       });
       return { uid: registro.uid };
     } catch (erro) {
@@ -248,7 +404,34 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
 
   function contaVerificada(conexao, uid, c) {
     const linha = conexao.prepare('SELECT * FROM mp_contas WHERE uid = ? AND sandbox_verificado = 1').get(uid);
-    return linha && c.motoristasTeste.includes(linha.collector_id) ? linha : null;
+    if (!linha) return null;
+    if (c.ambiente === 'PRODUCAO') {
+      if (linha.modo_teste !== 'PRODUCAO' || linha.client_id !== c.clientId) return null;
+      if (!idMp(linha.marketplace_id) || linha.marketplace_id === linha.collector_id) return null;
+      if (c.marketplaceProducaoId && linha.marketplace_id !== c.marketplaceProducaoId) return null;
+      return linha;
+    }
+    if (!c.motoristasTeste.includes(linha.collector_id)) return null;
+    if (c.modoTeste === 'CONTAS_FICTICIAS') {
+      if (linha.modo_teste !== 'CONTAS_FICTICIAS' || linha.client_id !== c.clientId) return null;
+      if (!idMp(linha.marketplace_id) || !c.marketplacesTeste.includes(linha.marketplace_id)) return null;
+      if (linha.marketplace_id === linha.collector_id) return null;
+      return linha;
+    }
+    if (linha.modo_teste && linha.modo_teste !== 'SANDBOX') return null;
+    if (linha.client_id && linha.client_id !== c.clientId) return null;
+    return linha;
+  }
+
+  function credencialInterna(linha, accessToken) {
+    return {
+      accessToken,
+      collectorId: linha.collector_id,
+      sandboxVerificado: true,
+      modoTeste: linha.modo_teste || 'SANDBOX',
+      clientId: linha.client_id || null,
+      marketplaceId: linha.marketplace_id || null
+    };
   }
 
   async function estadoVinculo(uid) {
@@ -275,16 +458,22 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
         client_id: c.clientId,
         client_secret: c.clientSecret,
         refresh_token: decifrar(linha.refresh_cifrado, c.chave)
-      }, c, linha.collector_id);
+      }, c, linha.collector_id, (c.ambiente === 'PRODUCAO' || c.modoTeste === 'CONTAS_FICTICIAS') ? linha.marketplace_id : null);
       const expiraEm = agora + dados.expires_in * 1000;
       if (expiraEm <= d.agora().getTime()) falhar('resposta_invalida');
-      const atualizada = conexao.prepare(`UPDATE mp_contas SET access_cifrado=?, refresh_cifrado=?, expira_em=?, atualizado_em=?
+      const atualizada = conexao.prepare(`UPDATE mp_contas SET access_cifrado=?, refresh_cifrado=?, expira_em=?, atualizado_em=?, client_id=?, modo_teste=?, marketplace_id=?
         WHERE uid=? AND refresh_cifrado=?`)
-        .run(cifrar(dados.access_token, c.chave), cifrar(dados.refresh_token, c.chave), expiraEm, d.agora().toISOString(), uid, linha.refresh_cifrado);
-      if (atualizada.changes) return { accessToken: dados.access_token, collectorId: linha.collector_id };
+        .run(cifrar(dados.access_token, c.chave), cifrar(dados.refresh_token, c.chave), expiraEm,
+          d.agora().toISOString(), dados.clientId, dados.modoTeste, dados.marketplaceId, uid, linha.refresh_cifrado);
+      if (atualizada.changes) {
+        return credencialInterna({
+          collector_id: linha.collector_id, modo_teste: dados.modoTeste,
+          client_id: dados.clientId, marketplace_id: dados.marketplaceId
+        }, dados.access_token);
+      }
       const atual = contaVerificada(conexao, uid, configuracao());
       return atual && atual.expira_em > d.agora().getTime()
-        ? { accessToken: decifrar(atual.access_cifrado, c.chave), collectorId: atual.collector_id } : null;
+        ? credencialInterna(atual, decifrar(atual.access_cifrado, c.chave)) : null;
     } catch (erro) {
       d.registrar('renovacao', codigoSeguro(erro));
       throw erro;
@@ -298,7 +487,7 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
     const linha = contaVerificada(conexao, uid, c);
     if (!linha) return null;
     if (linha.expira_em - d.agora().getTime() >= MARGEM_RENOVACAO_MS) {
-      return { accessToken: decifrar(linha.access_cifrado, c.chave), collectorId: linha.collector_id };
+      return credencialInterna(linha, decifrar(linha.access_cifrado, c.chave));
     }
     if (!renovacoes.has(uid)) renovacoes.set(uid, renovar(conexao, uid, linha, c).finally(() => renovacoes.delete(uid)));
     return renovacoes.get(uid);
@@ -352,5 +541,5 @@ CREATE TABLE IF NOT EXISTS mp_oauth_states(hash TEXT PRIMARY KEY, uid TEXT NOT N
     return true;
   }
 
-  return { iniciar, concluir, vinculado, obterContaMotorista, desvincular, tratar };
+  return { iniciar, concluir, vinculado, obterContaMotorista, confirmarMarketplaceFicticio, confirmarMarketplaceReal, desvincular, tratar };
 }
