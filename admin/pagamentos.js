@@ -216,7 +216,11 @@ export function criarTratadorPagamentos(deps = {}) {
     });
     let dados = null;
     try { dados = await resposta.json(); } catch { /* corpo vazio ou inválido */ }
-    return { ok: resposta.ok, status: resposta.status, dados };
+    const resultado = { ok: resposta.ok, status: resposta.status, dados };
+    if (!resposta.ok && method === 'POST' && caminho.endsWith('/refunds')) {
+      resultado.requestId = resposta.headers?.get?.('x-request-id');
+    }
+    return resultado;
   }
 
   async function autenticar(req) {
@@ -1104,6 +1108,17 @@ export function criarTratadorPagamentos(deps = {}) {
       json(res, 200, { ok: true, ignorado: 'referencia_split_invalida' });
       return;
     }
+    if (pid && (consulta.dados.status === 'refunded' || consulta.dados.transaction_amount_refunded > 0)) {
+      const p = (await db.collection('pagamentos').doc(pid).get()).data();
+      if (p?.splitModoTeste === 'CONTAS_FICTICIAS' && p.status === 'APROVADO' && p.reembolso && p.mpPaymentId === dataId
+          && validarPagamento(p, consulta.dados, pid, config, true)) {
+        const reembolso = await reembolsos.processar(pid, 'consulta');
+        if (consulta.dados.status === 'refunded') {
+          json(res, 200, { ok: true, resultado: reembolso?.status || 'notificacao_de_devolucao_recebida' });
+          return;
+        }
+      }
+    }
     const resultado = await aplicarPagamentoMp(db, consulta.dados);
     if (resultado.status) void encerrarCheckoutComPagamentoRegistrado(db, consulta.dados.external_reference).catch(() => {});
     json(res, 200, { ok: true, resultado: resultado.ignorado || resultado.status });
@@ -1151,6 +1166,7 @@ export function criarTratadorPagamentos(deps = {}) {
   tratar.varrerCheckouts = varrerCheckouts;
   tratar.varrerReembolsos = reembolsos.varrer;
   tratar.tentarReembolso = (id, autor) => reembolsos.processar(id, 'manual', autor);
+  tratar.conferirReembolso = (id, autor) => reembolsos.processar(id, 'conferir', autor);
   tratar.reembolsosHabilitados = () => d.config().reembolsosAtivos === true;
   return tratar;
 }

@@ -542,18 +542,28 @@ test('resposta ambígua e reinício reutilizam a chave gravada e preservam o est
   assert.equal(fs.docs.get('pagamentos/auto1/tentativas_reembolso/2').resultado, 'CONFIRMADO_NA_API');
 });
 
-test('saldo insuficiente requer conferência administrativa e mantém a chave no reenvio seguro', async () => {
+test('nova tentativa administrativa exibe a recusa sanitizada e mantém a chave até a confirmação', async () => {
   const fs = filaReembolso();
   const ctx = montar({ firestore: fs, config: configReembolso, respostasMp: [
     resposta(originalReembolso()), resposta({ id: 800 }), resposta([]), { status: 400, dados: {} }, resposta([]),
+    resposta(originalReembolso()), resposta({ id: 800 }), resposta([]),
+    { status: 401, dados: { error: 'unauthorized', cause: [{ code: 7 }] } }, resposta([]),
     resposta(originalReembolso()), resposta({ id: 800 }), resposta([]), resposta(devolucao()), resposta([devolucao()])
   ] });
   await ctx.tratar.varrerReembolsos();
   assert.equal(fs.docs.get('pagamentos/auto1').reembolso.status, 'REEMBOLSO_FALHOU');
+  const recusado = await ctx.tratar.tentarReembolso('auto1', 'admin-teste@example.invalid');
+  assert.equal(recusado.status, 'REEMBOLSO_FALHOU');
+  assert.equal(recusado.valorDevolvidoCentavos, 0);
+  assert.deepEqual(recusado.detalheProvedor, {
+    provedorHttpStatus: 401, provedorErroCodigo: 'unauthorized', provedorCausasCodigos: ['7']
+  });
   const r = await ctx.tratar.tentarReembolso('auto1', 'admin-teste@example.invalid');
   assert.equal(r.status, 'REEMBOLSADO');
+  assert.equal(r.detalheProvedor, undefined);
   const posts = chamadasDevolucao(ctx);
-  assert.equal(posts[0].opcoes.headers['X-Idempotency-Key'], posts[1].opcoes.headers['X-Idempotency-Key']);
+  assert.equal(posts.length, 3);
+  assert.equal(new Set(posts.map(post => post.opcoes.headers['X-Idempotency-Key'])).size, 1);
   assert.equal(fs.docs.get('pagamentos/auto1/tentativas_reembolso/2').autor, 'admin-teste@example.invalid');
 });
 

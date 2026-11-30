@@ -84,13 +84,14 @@ export const server=http.createServer(async(req,res)=>{
  if(path==='/api/usuarios'&&req.method==='GET'){json(res,200,await listarUsuarios());return;}
  if(path==='/api/caronas'&&req.method==='GET'){json(res,200,await listarCaronas());return;}
  if(path==='/api/pagamentos-admin'&&req.method==='GET'){json(res,200,{...await listarPagamentos(),reembolsosHabilitados:tratarPagamentos.reembolsosHabilitados()});return;}
- const reembolsoMatch=path.match(/^\/api\/pagamentos-admin\/([A-Za-z0-9_-]{1,128})\/reembolso\/tentar$/);
+ const reembolsoMatch=path.match(/^\/api\/pagamentos-admin\/([A-Za-z0-9_-]{1,128})\/reembolso\/(tentar|conferir)$/);
  if(reembolsoMatch&&req.method==='POST'){
   if(!tratarPagamentos.reembolsosHabilitados())fail('A execução de reembolsos de teste está desativada.',409);
   const id=reembolsoMatch[1];
-  audit(admin.email,'nova tentativa de reembolso solicitada',id,'Conferência de segurança no Mercado Pago');
-  const resultado=await tratarPagamentos.tentarReembolso(id,admin.email);
-  if(!resultado)fail('Este reembolso ainda não permite nova tentativa.',409);
+  const conferir=reembolsoMatch[2]==='conferir';
+  audit(admin.email,conferir?'conferência de reembolso solicitada':'nova tentativa de reembolso solicitada',id,'Conferência de segurança no Mercado Pago');
+  const resultado=conferir?await tratarPagamentos.conferirReembolso(id,admin.email):await tratarPagamentos.tentarReembolso(id,admin.email);
+  if(!resultado)fail(conferir?'Atualize o painel. A devolução já foi conferida ou está sendo consultada.':'Este reembolso ainda não permite nova tentativa.',409);
   audit(admin.email,'reembolso de teste consultado',id,resultado.ultimoResultado);
   json(res,200,{reembolso:resultado});return;
  }

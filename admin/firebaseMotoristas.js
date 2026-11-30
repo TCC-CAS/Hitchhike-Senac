@@ -372,6 +372,9 @@ export function montarPagamento(id, dados) {
     diferencaMotoristaCentavos: c(dados.diferencaMotoristaCentavos),
     divergenciaFinanceira: dados.divergenciaFinanceira === true,
     reembolso: reembolsoPublico(dados.reembolso, true),
+    ...(dados.splitModoTeste === 'CONTAS_FICTICIAS' && dados.split === true && dados.reembolso
+      && /^\d{1,20}$/.test(dados.mpPaymentId) && /^\d{1,20}$/.test(dados.mpCollectorId)
+      ? { pagamentoDevolucaoMp: String(dados.mpPaymentId), vendedorDevolucaoMp: String(dados.mpCollectorId) } : {}),
     criadoEm: dataIso(dados.criadoEm)
   };
 }

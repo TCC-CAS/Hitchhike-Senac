@@ -6,6 +6,8 @@ const PROCESSANDO = 'REEMBOLSO_EM_PROCESSAMENTO';
 const CONCLUIDO = 'REEMBOLSADO';
 const FALHOU = 'REEMBOLSO_FALHOU';
 const MINUTO = 60_000;
+const AUTORIZACAO_RECUSADA = 'REEMBOLSO_NAO_AUTORIZADO';
+const INTERVALO_CONFERENCIA = 30 * MINUTO;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const CODIGO_PROVEDOR = /^[A-Za-z0-9._:-]{1,64}$/;
 
@@ -24,7 +26,11 @@ export function resumirRecusaProvedor(resposta) {
   const provedorCausasCodigos = Array.isArray(resposta?.dados?.cause)
     ? [...new Set(resposta.dados.cause.map(c => codigoProvedorSeguro(c?.code)).filter(Boolean))].slice(0, 5)
     : [];
-  return { provedorHttpStatus, provedorErroCodigo, provedorCausasCodigos };
+  const detalhe = { provedorHttpStatus, provedorErroCodigo, provedorCausasCodigos };
+  if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(resposta?.requestId)) {
+    detalhe.provedorRequestId = resposta.requestId;
+  }
+  return detalhe;
 }
 
 export function reservaRemovida(pagamento, carona, pedido) {
@@ -68,7 +74,8 @@ export function reembolsoPublico(r, administrativo = false) {
     ...dados, operacaoId: r.operacaoId ?? null, operacoesConfirmadas: r.operacoesConfirmadas ?? [],
     agendadoEm: iso(r.agendadoEm), ultimaTentativaEm: iso(r.ultimaTentativaEm), concluidoEm: iso(r.concluidoEm),
     ultimoResultado: r.ultimoResultado ?? null, intervencao: r.intervencao === true,
-    podeTentar: r.status === FALHOU && r.podeTentar === true
+    podeTentar: r.status === FALHOU && r.podeTentar === true && !r.somenteConsulta,
+    somenteConsulta: r.somenteConsulta === true && r.status !== CONCLUIDO
   };
 }
 
@@ -185,7 +192,9 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     }
     const conhecido = conferir(antes);
     if (conhecido) return conhecido;
-    if (modo === 'consulta') return operacao(p.reembolso.status, 'VALOR_CONFERIDO', null, { valorDevolvidoCentavos: antes.total });
+    if (modo === 'consulta') return operacao(p.reembolso.status, 'VALOR_CONFERIDO', null, {
+      valorDevolvidoCentavos: antes.total, operacoesConfirmadas: antes.confirmadas.map(r => r.id)
+    });
 
     const saldo = total - antes.total;
     if (p.reembolso.chave && p.reembolso.saldoSolicitadoCentavos !== saldo) {
@@ -196,6 +205,13 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
     const resposta = await mercadoPago(rotaReembolso, {
       method: 'POST', token, chaveIdempotencia: chave, headers: cabecalhosPix, body: antes.total ? { amount: saldo / 100 } : {}
     });
+    if (p.split === true && p.splitModoTeste === 'CONTAS_FICTICIAS' && [401, 403].includes(resposta.status)) {
+      // Preserve a recusa mesmo quando a próxima leitura do provedor falhar.
+      return falha(AUTORIZACAO_RECUSADA, false, {
+        somenteConsulta: true, valorDevolvidoCentavos: antes.total, operacoesConfirmadas: antes.confirmadas.map(r => r.id),
+        detalheProvedor: resumirRecusaProvedor(resposta)
+      });
+    }
     const refundId = idMp(resposta.dados?.id);
     const idConfere = refundId && idMp(resposta.dados?.payment_id) === mpId;
     const depois = await ler();
@@ -237,13 +253,23 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
       }
       if (millis(r.reservadoAte) > momento.getTime()) return null;
       if (modo === 'automatico' && (millis(p.reembolsoProximaEm) === null || millis(p.reembolsoProximaEm) > momento.getTime())) return null;
-      if (modo === 'manual' && (r.status !== FALHOU || r.podeTentar !== true)) return null;
+      if (modo === 'manual' && (r.status !== FALHOU || r.podeTentar !== true || r.somenteConsulta)) return null;
+      let somenteConsulta = r.somenteConsulta === true;
+      // Na versão anterior a recusa HTTP ficava somente nas tentativas, inclusive após uma consulta do passageiro.
+      if (!somenteConsulta && p.splitModoTeste === 'CONTAS_FICTICIAS' && r.status === FALHOU
+          && r.ultimoResultado === 'RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO') {
+        const recusas = await tx.get(db.collection(`pagamentos/${id}/tentativas_reembolso`)
+          .where('provedorHttpStatus', 'in', [401, 403]).limit(1));
+        somenteConsulta = recusas.docs.length > 0;
+      }
       const tentativas = r.tentativas + 1;
-      const nova = { ...r, lease, reservadoAte: new Date(momento.getTime() + 3 * MINUTO), tentativas, ultimaTentativaEm: momento };
+      const nova = { ...r, ...(somenteConsulta ? { somenteConsulta: true, podeTentar: false } : {}),
+        lease, reservadoAte: new Date(momento.getTime() + 3 * MINUTO), tentativas, ultimaTentativaEm: momento };
+      const consultar = somenteConsulta || modo === 'consulta' || modo === 'conferir';
       const historico = db.collection(`pagamentos/${id}/tentativas_reembolso`).doc(String(tentativas));
       tx.update(ref, { reembolso: nova });
-      tx.set(historico, { iniciadaEm: momento, modo, autor, resultado: 'INICIADA' });
-      return { p: { ...p, reembolso: nova }, historico };
+      tx.set(historico, { iniciadaEm: momento, modo, autor, somenteConsulta: consultar, resultado: 'INICIADA' });
+      return { p: { ...p, reembolso: nova }, historico, consultar };
     });
     if (!reserva) return null;
     const preparar = (saldo, mpId) => db.runTransaction(async tx => {
@@ -262,17 +288,23 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
       const token = p.split === true
         ? (p.splitPreferenciaConfirmada === true ? await tokenDoSplit(p) : null)
         : cfg.accessToken;
-      resultado = await executar(db, id, p, token, modo, preparar);
+      resultado = await executar(db, id, p, token, reserva.consultar ? 'consulta' : modo, preparar);
     } catch {
       resultado = esperaApi();
     }
     return db.runTransaction(async tx => {
       const p = (await tx.get(ref)).data();
       if (p.reembolso.lease !== lease) return null;
-      if (modo === 'consulta' && reserva.p.reembolso.status === FALHOU && resultado.status !== CONCLUIDO) {
-        resultado = operacao(FALHOU, reserva.p.reembolso.ultimoResultado, null, {
+      if (reserva.consultar && reserva.p.reembolso.status === FALHOU && !p.reembolso.somenteConsulta && resultado.status !== CONCLUIDO) {
+        resultado = operacao(FALHOU, reserva.p.reembolso.ultimoResultado, null, { ...resultado.dados,
           intervencao: true, podeTentar: reserva.p.reembolso.podeTentar === true
         });
+      }
+      if ((p.reembolso.somenteConsulta || resultado.dados.somenteConsulta) && resultado.status !== CONCLUIDO) {
+        const emConferencia = resultado.status === PROCESSANDO && resultado.ultimoResultado !== 'VALOR_CONFERIDO';
+        const motivo = resultado.ultimoResultado === 'VALOR_CONFERIDO' ? AUTORIZACAO_RECUSADA : resultado.ultimoResultado;
+        resultado = operacao(emConferencia ? PROCESSANDO : FALHOU, motivo, INTERVALO_CONFERENCIA,
+          { ...resultado.dados, somenteConsulta: true, intervencao: !emConferencia, podeTentar: false });
       }
       const { status, ultimoResultado, espera, dados } = resultado;
       const { detalheProvedor, ...dadosReembolso } = dados;
@@ -283,14 +315,15 @@ export function criarProcessadorReembolsos({ banco, agora, config, mercadoPago, 
         intervencao: dadosReembolso.intervencao === true || alertaTecnico, podeTentar: dadosReembolso.podeTentar === true
       };
       const intervalo = espera && alertaTecnico ? Math.max(espera, 15 * MINUTO) : espera;
-      const proxima = modo === 'consulta' && !espera && status !== CONCLUIDO && status !== FALHOU
+      const proxima = reserva.consultar && !espera && status !== CONCLUIDO && status !== FALHOU
         ? p.reembolsoProximaEm : intervalo ? new Date(atual.getTime() + intervalo) : null;
       tx.update(ref, { reembolso, reembolsoProximaEm: proxima ?? null });
       tx.update(reserva.historico, {
         resultado: ultimoResultado, status, concluidaEm: atual, operacaoId: reembolso.operacaoId ?? null,
         ...(detalheProvedor || {})
       });
-      return reembolsoPublico(reembolso, modo === 'manual');
+      const publico = reembolsoPublico(reembolso, modo === 'manual' || modo === 'conferir');
+      return modo === 'manual' && detalheProvedor ? { ...publico, detalheProvedor } : publico;
     });
   }
 

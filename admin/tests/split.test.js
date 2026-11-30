@@ -17,6 +17,7 @@ delete process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
 const { calcularSplit, conferirRepasse, lerTarifaEstimadaBp, sobraArredondamentoTarifa } = await import('../split.js');
 const { cifrar, decifrar, lerChaveCifra, criarOauthMercadoPago, contaOAuthTesteVerificada, contaOAuthFicticiaVerificada } = await import('../mercadopagoOauth.js');
 const { criarTratadorPagamentos } = await import('../pagamentos.js');
+const { criarServicoCaronas } = await import('../caronasApi.js');
 const { agendarReembolso, resumirRecusaProvedor } = await import('../reembolsos.js');
 const { montarPagamento, definirProvedorParaTeste } = await import('../firebaseMotoristas.js');
 const { server: servidorAdmin } = await import('../server.js');
@@ -1128,9 +1129,14 @@ test('endpoint administrativo /api/pagamentos-admin: exige sessão de administra
       headers: { 'Content-Type': 'application/json', ...headers }, body: '{}' });
     assert.equal((await tentar({})).status, 401);
     assert.equal((await tentar({ cookie, 'sec-fetch-site': 'cross-site' })).status, 403);
+    const conferir = headers => fetch(rotaReembolso.replace('/tentar', '/conferir'), { method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers }, body: '{}' });
+    assert.equal((await conferir({})).status, 401);
+    assert.equal((await conferir({ cookie, 'sec-fetch-site': 'cross-site' })).status, 403);
     const { tratarPagamentos } = await import('../pagamentos.js');
     const habilitados = tratarPagamentos.reembolsosHabilitados;
     const tentativaOriginal = tratarPagamentos.tentarReembolso;
+    const conferenciaOriginal = tratarPagamentos.conferirReembolso;
     try {
       tratarPagamentos.reembolsosHabilitados = () => false;
       assert.equal((await tentar({ cookie })).status, 409);
@@ -1141,11 +1147,19 @@ test('endpoint administrativo /api/pagamentos-admin: exige sessão de administra
         return { status: 'REEMBOLSO_EM_PROCESSAMENTO', ultimoResultado: 'AGUARDANDO_MERCADO_PAGO' };
       };
       assert.equal((await tentar({ cookie })).status, 200);
+      tratarPagamentos.tentarReembolso = () => assert.fail('Conferência não pode solicitar devolução');
+      tratarPagamentos.conferirReembolso = async (id, autor) => {
+        assert.equal(id, 'pag1');
+        assert.equal(autor, 'finadmin@example.com');
+        return { status: 'REEMBOLSO_FALHOU', ultimoResultado: 'REEMBOLSO_NAO_AUTORIZADO', valorDevolvidoCentavos: 0 };
+      };
+      assert.equal((await (await conferir({ cookie })).json()).reembolso.valorDevolvidoCentavos, 0);
       const acoes = sqliteAdmin.prepare('SELECT action FROM audit WHERE target = ?').all('pag1');
       assert.ok(acoes.some(a => a.action === 'nova tentativa de reembolso solicitada'));
     } finally {
       tratarPagamentos.reembolsosHabilitados = habilitados;
       tratarPagamentos.tentarReembolso = tentativaOriginal;
+      tratarPagamentos.conferirReembolso = conferenciaOriginal;
     }
 
     // Mesmo autenticado, POST em /api/pagamentos-admin não é permitido (somente leitura GET)
@@ -1264,6 +1278,106 @@ async function vincularFicticio(ctx, {
   ctx.fila.push(respostaClientCreds(), perfilMkt, tokenOauth, perfilMot);
   return ctx.oauth.concluir('codigo-ficticio-1', url.searchParams.get('state'));
 }
+
+async function cancelamentoPagoComSaldo() {
+  const ctx = montarFicticio({ configPag: { reembolsosAtivos: true } });
+  await vincularFicticio(ctx);
+  ctx.chamadas.length = 0;
+  const mp = pagamentoMp({ live_mode: true, collector_id: 3796774566, payer: { id: 3797087942 },
+    payment_method_id: 'account_money' });
+  ctx.store.docs.set('pagamentos/auto1', {
+    ambiente: 'TESTE', status: 'APROVADO', split: true, splitModoTeste: 'CONTAS_FICTICIAS', splitMetodo: 'SALDO',
+    splitIsolamentoFicticioConfirmado: true, splitPreferenciaConfirmada: true, reconciliacao: 'CONFERIDA',
+    caronaId: 'carona1', motoristaUid: 'mot1', passageiroUid: 'pass1', solicitacaoId: 'carona1_pass1',
+    mpPaymentId: String(mp.id), mpCollectorId: '3796774566', mpPayerId: '3797087942', mpMarketplaceId: '3887138532',
+    mpClientId: '6537436410616802', totalCentavos: 2500, valorBaseCentavos: 2000
+  });
+  const caronas = criarServicoCaronas({ firestore: () => ctx.store, agoraMs: () => ctx.relogio.t,
+    serverTimestamp: () => new Date(ctx.relogio.t) });
+  const cancelada = await caronas.cancelar('mot1', 'carona1', 'Cancelamento de teste pelo motorista');
+  assert.equal(cancelada.solicitacoesCanceladas, 1);
+  const registro = () => ctx.store.docs.get('pagamentos/auto1');
+  assert.equal(registro().reembolso.status, 'REEMBOLSO_PENDENTE');
+  const leitura = (refunds, original = mp) => [
+    { status: 200, dados: original }, respostaPerfilTeste(3796774566), { status: 200, dados: refunds }
+  ];
+  return { ctx, mp, registro, leitura };
+}
+
+test('cancelamento com SALDO: 401 agenda apenas leituras e concilia devolução parcial e integral sem duplicidade', async () => {
+  const { ctx, mp, registro, leitura } = await cancelamentoPagoComSaldo();
+  const base = await iniciar(ctx.servidor);
+  try {
+    ctx.fila.push(...leitura([]), { status: 401, dados: { error: 'unauthorized', cause: [{ code: 7 }] } });
+    await Promise.all([ctx.tratar.varrerReembolsos(), ctx.tratar.varrerReembolsos()]);
+    const p = registro();
+    assert.equal(p.reembolso.ultimoResultado, 'REEMBOLSO_NAO_AUTORIZADO');
+    assert.equal(p.reembolso.podeTentar, false);
+    assert.equal(p.reembolso.valorDevolvidoCentavos, 0);
+    assert.ok(p.reembolsoProximaEm > new Date(ctx.relogio.t));
+    assert.equal(await ctx.tratar.tentarReembolso('auto1', 'admin'), null);
+    const tentativa = ctx.store.docs.get('pagamentos/auto1/tentativas_reembolso/1');
+    assert.deepEqual(tentativa.provedorCausasCodigos, ['7']);
+    const linha = montarPagamento('auto1', p);
+    assert.equal(linha.pagamentoDevolucaoMp, String(mp.id));
+    assert.equal(linha.vendedorDevolucaoMp, String(mp.collector_id));
+    ctx.relogio.t = p.reembolsoProximaEm.getTime();
+    ctx.fila.push({ erroRede: true });
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(registro().reembolso.somenteConsulta, true);
+    assert.ok(registro().reembolsoProximaEm > new Date(ctx.relogio.t));
+    const parcial = { id: 711, payment_id: mp.id, amount: 5, status: 'approved' };
+    ctx.fila.push(...leitura([parcial]));
+    const r = await ctx.tratar.conferirReembolso('auto1', 'admin');
+    assert.equal(r.valorDevolvidoCentavos, 500);
+    assert.deepEqual(r.operacoesConfirmadas, ['711']);
+    const pendente = { id: 712, payment_id: mp.id, amount: 20, status: 'pending' };
+    ctx.relogio.t = registro().reembolsoProximaEm.getTime();
+    ctx.fila.push(...leitura([parcial, pendente]));
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(registro().reembolso.status, 'REEMBOLSO_EM_PROCESSAMENTO');
+    assert.equal(registro().reembolso.valorDevolvidoCentavos, 500);
+    // O webhook é um aviso. Só os GETs autenticados com o OAuth do vendedor confirmam o total.
+    const devolvido = { ...mp, status: 'refunded', transaction_amount_refunded: 25 };
+    ctx.fila.push({ status: 200, dados: devolvido }, ...leitura([parcial, { ...pendente, status: 'approved' }], devolvido));
+    const aviso = await webhook(base, String(mp.id));
+    assert.equal(aviso.status, 200);
+    assert.equal((await aviso.json()).resultado, 'REEMBOLSADO');
+    assert.equal(registro().reembolso.status, 'REEMBOLSADO');
+    assert.deepEqual(registro().reembolso.operacoesConfirmadas, ['711', '712']);
+    assert.equal(registro().reembolso.valorDevolvidoCentavos, 2500);
+    assert.equal(registro().reembolsoProximaEm, null);
+    const status = await fetch(base + '/api/pagamentos/auto1/status', { headers: { Authorization: 'Bearer ' + TOKEN_PASSAGEIRO } });
+    assert.equal((await status.json()).reembolso.status, 'REEMBOLSADO');
+    const posts = ctx.chamadas.filter(c => c.metodo === 'POST' && c.url.endsWith('/refunds'));
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].corpo, {});
+    assert.ok(posts[0].headers['X-Idempotency-Key']);
+    assert.equal(posts[0].headers.Authorization, 'Bearer ' + TOKEN_MOT_FICTICIO);
+    assert.equal(ctx.fila.length, 0);
+  } finally { await encerrar(ctx.servidor); ctx.bancoOauth.close(); }
+});
+
+test('recusa 401 legada no histórico: até o botão antigo confere por GET e volta a acompanhar a devolução externa', async () => {
+  const { ctx, registro, leitura, mp } = await cancelamentoPagoComSaldo();
+  try {
+    const p = registro();
+    Object.assign(p.reembolso, { status: 'REEMBOLSO_FALHOU', podeTentar: true, tentativas: 2,
+      ultimoResultado: 'RECUSA_DO_PROVEDOR_VERIFIQUE_SALDO_E_PRAZO' });
+    p.reembolsoProximaEm = null;
+    ctx.store.docs.set('pagamentos/auto1/tentativas_reembolso/1', { provedorHttpStatus: 401, provedorCausasCodigos: ['7'] });
+    ctx.store.docs.set('pagamentos/auto1/tentativas_reembolso/2', { modo: 'consulta' });
+    ctx.fila.push(...leitura([]));
+    const resultado = await ctx.tratar.tentarReembolso('auto1', 'admin');
+    assert.equal(resultado.somenteConsulta, true);
+    assert.equal(resultado.valorDevolvidoCentavos, 0);
+    ctx.relogio.t = registro().reembolsoProximaEm.getTime();
+    ctx.fila.push(...leitura([{ id: 713, payment_id: mp.id, amount: 25, status: 'approved' }]));
+    await ctx.tratar.varrerReembolsos();
+    assert.equal(registro().reembolso.status, 'REEMBOLSADO');
+    assert.equal(ctx.chamadas.filter(c => c.metodo === 'POST').length, 0);
+  } finally { ctx.bancoOauth.close(); }
+});
 
 test('oauth contas fictícias: confirma Marketplace test_user, gera/renova APP_USR sem test_token e isola da aplicação anterior', async () => {
   const bancoOauth = new DatabaseSync(':memory:');
@@ -1727,8 +1841,11 @@ test('split contas fictícias: R$ 10,00 com sobra de +1 centavo da tarifa aprova
 
 
 test('reembolso: observabilidade segura sanitiza códigos do provedor e registra na tentativa sem vazar dados sensíveis', async () => {
+  const requestId = 'ad355e9d-cf1c-4792-af39-cc23f32290cf';
+  assert.equal(resumirRecusaProvedor({ status: 401, requestId }).provedorRequestId, requestId);
   assert.deepEqual(resumirRecusaProvedor({
     status: 400,
+    requestId: 'Bearer segredo-nao-gravar',
     dados: {
       error: 'bad_request',
       message: 'Bearer APP_USR-segredo CPF 123.456.789-00',
