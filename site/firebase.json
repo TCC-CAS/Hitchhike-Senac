@@ -1,0 +1,40 @@
+{
+  "hosting": {
+    "public": "dist",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "site": "hitchhike-9568f",
+    "headers": [
+      {
+        "source": "/",
+        "headers": [
+          {
+            "value": "no-cache",
+            "key": "Cache-Control"
+          }
+        ]
+      },
+      {
+        "source": "/index.html",
+        "headers": [
+          {
+            "value": "no-cache",
+            "key": "Cache-Control"
+          }
+        ]
+      },
+      {
+        "source": "/config.js",
+        "headers": [
+          {
+            "value": "no-cache",
+            "key": "Cache-Control"
+          }
+        ]
+      }
+    ]
+  }
+}

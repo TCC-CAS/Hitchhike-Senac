@@ -77,6 +77,10 @@ Hitchhike-Senac/
 │
 ├── admin/                # Backend e painel administrativo
 │
+├── site/                 # Página pública de download do APK
+│
+├── docs/                 # Trabalho final e documentação técnica
+│
 ├── gradle/               # Configurações do Gradle
 │
 ├── README.md             # Documentação principal
@@ -85,6 +89,8 @@ Hitchhike-Senac/
 ├── settings.gradle.kts   # Configuração dos módulos
 └── gradlew               # Gradle Wrapper
 ```
+
+O [trabalho final em Word e PDF](docs/trabalho-final/) está disponível em `docs/trabalho-final/`. A [página pública de download](https://hitchhike-9568f.web.app/#download) oferece o APK de demonstração com pagamentos fictícios.
 
 ## Como executar
 

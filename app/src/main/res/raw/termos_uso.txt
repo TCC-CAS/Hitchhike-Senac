@@ -1,32 +1,63 @@
 Termos de Uso da Plataforma Hitchhike
 
+Versão de 29 de novembro de 2026 · Demonstração acadêmica
+
 Cláusula 1 – Objeto e responsáveis
+
 Estes termos descrevem as condições de uso propostas para o Hitchhike, projeto acadêmico desenvolvido por Guilherme dos Santos Medeiros, Isabella Dichirico e Pedro Henrique Macedo Cunha. A plataforma tem a finalidade de organizar caronas na comunidade acadêmica do Senac Santo Amaro. A identificação de uma futura pessoa jurídica operadora deverá ser informada antes de eventual operação comercial.
+
 Cláusula 2 – Acesso e cadastro
-O acesso exige e-mail institucional dos domínios autorizados, dados verdadeiros e concordância com a versão dos termos apresentada no cadastro. A confirmação do e-mail deve ocorrer pelo mecanismo disponibilizado na versão integrada. A simples presença de um domínio institucional não assegura identidade ou vínculo atual.
+
+O acesso é restrito a pessoas com 18 anos completos ou mais, que atendam aos requisitos institucionais, utilizem endereço nos domínios autorizados e forneçam dados verdadeiros. O usuário deve conhecer e aceitar a versão dos termos apresentada no cadastro. A confirmação do e-mail é exigida e não comprova, isoladamente, idade, identidade ou manutenção do vínculo institucional. O serviço não se destina a crianças e adolescentes; a verificação da idade deve estar implementada antes de sua disponibilização operacional.
+
 Cláusula 3 – Responsabilidade pelas credenciais
+
 O usuário deve proteger sua senha, não compartilhar a conta e comunicar suspeita de acesso indevido ao suporte. A plataforma deve disponibilizar saída da conta e recuperação segura de credenciais, conforme os requisitos técnicos.
+
 Cláusula 4 – Condição do motorista e do veículo
-Oferecer carona depende do cadastro e da verificação da habilitação e dos dados do veículo. O motorista responde pela veracidade das informações, condições do veículo, disponibilidade informada e observância das normas de trânsito. A indicação de documento anexado não equivale à sua autenticação.
+
+A publicação de ofertas de carona depende do preenchimento dos dados exigidos do condutor e do veículo, da aprovação administrativa e da atualização dessa condição no aplicativo. O motorista deve fornecer informações verdadeiras, manter os dados atualizados e observar as condições do veículo, a disponibilidade informada e as normas de trânsito. A confirmação do endereço institucional, a aprovação administrativa e a verificação documental são procedimentos distintos. O preenchimento dos campos, a indicação de documento anexado ou a aprovação administrativa não comprovam, isoladamente, a autenticidade da CNH. O condutor deve possuir habilitação válida e compatível com o veículo e observar as exigências legais aplicáveis à atividade efetivamente exercida. A capacidade oferecida deve respeitar os assentos e os cintos disponíveis, excluído o assento do motorista.
+
 Cláusula 5 – Oferta e participação
-A oferta informa origem por região, destino, saída, chegada prevista, vagas e valor. O pedido fica pendente até o aceite do motorista. O passageiro deve respeitar os horários e as condições aceitas e não solicitar viagens incompatíveis. A conta pode atuar como motorista ou passageiro, respeitadas as condições de cada papel.
-Cláusula 6 – Planos e valores
-O modelo prevê plano gratuito com duas participações semanais como passageiro e premium com cinco, por R$ 9,00 mensais. Ambos mantêm taxa administrativa de R$ 2,50 por participação aceita. Antes de solicitar, devem ser exibidos valor da participação, taxa e total. A assinatura não é ilimitada. A oferta de cobrança real depende de implementação e das condições de contratação apresentadas ao usuário.
+
+A oferta informa origem por região, destino, saída, chegada prevista, vagas e valor. O pedido fica pendente até o aceite do motorista. O passageiro deve respeitar os horários e as condições aceitas e não solicitar viagens incompatíveis. A conta pode atuar como motorista ou passageiro, respeitadas as condições de cada papel. Cada solicitação corresponde a um passageiro cadastrado e a uma vaga. Acompanhar outra pessoa exige cadastro e solicitação próprios, com aceite e disponibilidade; uma reserva individual não autoriza transportar grupo não identificado.
+
+Cláusula 6 – Valor da participação e taxa administrativa
+
+O motorista informa o valor-base de cada participação individual. A plataforma aplica taxa administrativa de 25% sobre o valor-base, arredondada ao centavo mais próximo, com meio centavo arredondado para cima. O total apresentado ao passageiro corresponde à soma do valor-base com a taxa. O valor-base corresponde à parcela prevista para o motorista. Antes da confirmação da solicitação, a plataforma informa o valor-base, a taxa, o total e as condições de pagamento aplicáveis.
+
 Cláusula 7 – Registro e pagamento
-O registro financeiro de uma participação não comprova que o valor foi recebido. A aplicação deverá identificar o meio e o estado do pagamento quando houver essa funcionalidade. O projeto não oferece carteira digital, crédito interno ou serviço bancário. Não se deve informar pagamento aprovado sem confirmação do meio efetivamente utilizado.
+
+Na versão acadêmica, o Mercado Pago é utilizado em ambiente de teste, com valores fictícios. A aplicação apresenta o valor-base, a taxa e o total da participação para fins de demonstração. A confirmação no teste depende de retorno do provedor. O projeto dispensa carteira digital e crédito interno próprios.
+
 Cláusula 8 – Cancelamentos e restituições
-O cancelamento regular de participação aceita deve observar antecedência mínima de 30 minutos da saída. O cancelamento da oferta pelo motorista deve informar todos os participantes. A composição financeira deve manter histórico de cancelamento, reversão ou restituição aplicável. Condições adicionais de reembolso e da assinatura devem ser informadas antes de contratar a cobrança. Risco à segurança deve ser comunicado ao suporte mesmo fora do prazo regular.
+
+O cancelamento regular de uma participação aceita deve observar a antecedência mínima de 30 minutos em relação à saída prevista, conforme a regra de negócio. O cancelamento da oferta pelo motorista deve ser comunicado aos participantes. Em situações de risco à segurança, o usuário pode entrar em contato com o suporte mesmo fora desse prazo. O cancelamento da participação e o estado do pagamento são tratados separadamente. A versão de demonstração utiliza pagamentos fictícios. O fluxo automatizado de reembolso permanece previsto para uma versão futura. Dúvidas sobre os registros de teste podem ser encaminhadas ao canal de suporte informado nestes termos.
+
 Cláusula 9 – Condutas proibidas
-São vedados perfis falsos, documentos fraudulentos, uso indevido de dados de terceiros, assédio, discriminação, ameaça e outras condutas ilegais ou que comprometam a segurança. As interações devem respeitar os participantes e as finalidades acadêmicas do serviço.
+
+São proibidos perfis falsos, documentos fraudulentos, uso indevido de dados, assédio, ameaças e discriminação, inclusive por raça, cor, etnia, origem, sexo, identidade de gênero, orientação sexual, religião, deficiência ou idade. A plataforma repudia essas condutas. O usuário pode encaminhar relatos ao canal de suporte, com as informações necessárias à análise das regras de uso. A apresentação de boletim de ocorrência não é requisito geral para receber o relato e não impede o usuário de procurar as autoridades competentes.
+
 Cláusula 10 – Avaliações e análise administrativa
-Avaliações devem decorrer de participação elegível e respeitar o prazo de 48 horas após o término previsto. Não são admitidas avaliações de terceiros ou duplicadas. Suspensões devem apresentar motivo e canal de contestação, com revisão administrativa. A inexistência de notas não caracteriza reputação negativa.
+
+Avaliações devem decorrer de participação elegível e observar o prazo previsto na aplicação, sem duplicidade ou avaliação de terceiros. Relatos de conduta devem seguir fluxo de recebimento, registro, análise restrita às regras da plataforma, decisão fundamentada, comunicação e possibilidade de contestação. Conforme a gravidade, o risco e os elementos disponíveis, podem ser aplicadas advertência, restrição temporária ou exclusão, de forma proporcional. Medidas de proteção não dependem de declarar culpa criminal nem substituem investigação policial ou decisão judicial. A equipe não determina a ocorrência de crime; preserva o atendimento e encaminha informações às autoridades nas hipóteses legais. As medidas previstas dependem de implementação e de procedimento verificável.
+
 Cláusula 11 – Privacidade e localização
-O tratamento de dados é descrito na Política de Privacidade do Apêndice G. Ponto exato de encontro e dados de contato ficam restritos aos envolvidos com participação aceita. Documentos de habilitação não são divulgados no perfil público. A permissão de localização do aparelho deve ser solicitada apenas quando necessária à funcionalidade.
+
+O tratamento de dados é descrito na Política de Privacidade disponível no aplicativo. Ponto exato de encontro e dados de contato ficam restritos aos envolvidos com participação aceita. Documentos de habilitação não são divulgados no perfil público. A permissão de localização do aparelho deve ser solicitada apenas quando necessária à funcionalidade.
+
 Cláusula 12 – Papel da plataforma
-O Hitchhike organiza informações e interações entre motoristas e passageiros. A condução do veículo cabe ao motorista. Esse papel não elimina obrigações legais da equipe operadora nem autoriza prometer ausência de risco. O usuário deve comunicar inconsistências e situações de risco ao canal de suporte.
+
+O Hitchhike tem a finalidade de apoiar caronas na comunidade acadêmica e organizar informações e interações entre motoristas e passageiros. A condução do veículo cabe ao motorista. A finalidade de colaboração não afasta obrigações legais da equipe ou dos participantes e não permite presumir o enquadramento jurídico apenas pelo nome carona. O projeto não anuncia garantia de renda ou vínculo de emprego; eventual exploração profissional e os requisitos correspondentes exigem avaliação própria. A plataforma não substitui autoridades policiais ou judiciais e deve cumprir as responsabilidades legais que lhe forem aplicáveis.
+
 Cláusula 13 – Correção e encerramento da conta
-O usuário pode solicitar correção de dados e encerramento da conta pelo canal de suporte. A equipe deve verificar a identidade de forma proporcional e informar o atendimento e eventuais retenções justificadas. O encerramento não implica eliminação automática de todo registro quando houver hipótese legal de conservação.
+
+O usuário pode solicitar correção de dados e encerramento da conta pelo canal de atendimento divulgado, com verificação proporcional de identidade. A equipe deve informar o andamento, o atendimento e eventuais retenções justificadas. Encerrar a conta, excluir credenciais e eliminar dados são operações distintas; não se promete eliminação imediata de todos os registros quando houver conservação legalmente exigida. A existência de botão de exclusão e o alcance da remoção em todos os armazenamentos dependem de implementação e teste.
+
 Cláusula 14 – Validações e serviços externos
+
 Qualquer consulta a serviços externos, inclusive fontes oficiais, depende de integração efetivamente disponível, finalidade informada e acesso autorizado. O texto dos termos não significa que exista consulta automática a bases governamentais. Inconsistências devem ser tratadas por procedimento transparente de atualização ou análise.
+
 Cláusula 15 – Atualizações e contato
+
 Alterações relevantes destes termos devem ser comunicadas antes de produzir efeitos sobre o uso. A aplicação deve identificar a versão apresentada e o aceite correspondente. Dúvidas, reclamações e solicitações podem ser encaminhadas a hitchhike.suporte@gmail.com, canal definido para o projeto.

@@ -1,28 +1,73 @@
 Política de Privacidade da Plataforma Hitchhike
 
+Versão de 29 de novembro de 2026 · Demonstração acadêmica
+
 Cláusula 1 – Responsáveis e finalidade
-Esta política descreve o tratamento de dados previsto para o Hitchhike, projeto acadêmico desenvolvido por Guilherme dos Santos Medeiros, Isabella Dichirico e Pedro Henrique Macedo Cunha. O canal de atendimento é hitchhike.suporte@gmail.com. A eventual entidade responsável pela operação futura, seus contatos e seus prestadores devem ser identificados antes da disponibilização do serviço ao público.
+
+Esta política descreve o tratamento de dados previsto para o Hitchhike, projeto acadêmico desenvolvido por Guilherme dos Santos Medeiros, Isabella Dichirico e Pedro Henrique Macedo Cunha. O canal de atendimento é hitchhike.suporte@gmail.com. A eventual entidade responsável pela operação futura, seus contatos e seus prestadores devem ser identificados antes da disponibilização do serviço ao público. Solicitações sobre dados pessoais podem ser enviadas a esse endereço.
+
 Cláusula 2 – Dados de cadastro e autenticação
-O cadastro utiliza nome, e-mail institucional, curso, instituição e papel na conta. A senha é fornecida para autenticação e deve ser armazenada por mecanismo próprio de derivação, nunca em texto simples. A confirmação da caixa institucional e os registros de sessão devem ser limitados à finalidade de controle de acesso.
+
+O cadastro utiliza nome, endereço de correio eletrônico institucional, curso, instituição e papel na conta. O Firebase Authentication é utilizado para autenticação, confirmação do endereço informado e envio da mensagem de redefinição de senha. A senha não deve ser armazenada em texto simples nas bases de perfil do aplicativo ou nos registros administrativos. Os identificadores da conta e os registros de sessão devem ser utilizados para controle de acesso e funcionamento das funcionalidades autorizadas. A confirmação do endereço institucional não comprova, isoladamente, a identidade civil ou o vínculo acadêmico atualizado do usuário. O acesso revisado é restrito a maiores de idade. A equipe deve definir e informar os dados estritamente necessários e o mecanismo de verificação etária antes da coleta; a versão de código analisada não comprova esse controle.
+
 Cláusula 3 – Dados do condutor e da viagem
-Para oferecer caronas, podem ser necessários dados da CNH e do veículo, como placa, modelo, cor e capacidade. A operação de viagens utiliza origem, destino, ponto de encontro, horários, solicitações e estados de participação. Avaliações e mensagens serão tratadas somente quando as respectivas funcionalidades estiverem disponíveis.
+
+Para oferecer caronas, podem ser necessários dados da CNH e do veículo, como placa, modelo, cor e capacidade. A operação de viagens utiliza origem, destino, ponto de encontro, horários, solicitações e estados de participação. Avaliações e mensagens serão tratadas somente quando as respectivas funcionalidades estiverem disponíveis. O recebimento de relatos de conduta deve limitar a coleta ao necessário para o atendimento. Informações sensíveis eventualmente apresentadas exigem enquadramento e salvaguardas próprios, sem autorização genérica para coletar documentos, imagens ou gravações.
+
 Cláusula 4 – Finalidades e bases de tratamento
-Os dados devem ser utilizados para criar e administrar contas, organizar caronas e atender solicitações dos titulares. A execução das funcionalidades solicitadas deve observar a base legal adequada. Obrigações legais e prevenção de fraude exigem finalidade e necessidade documentadas. Quando o tratamento depender de consentimento, ele deverá ser específico e revogável; aceitar os termos não constitui autorização genérica para qualquer uso de dados.
+
+Para os dados necessários ao cadastro e às operações solicitadas pelo titular, a hipótese proposta é a execução de contrato ou de procedimentos preliminares, conforme art. 7º, V, da LGPD. Guarda obrigatória e atendimento de obrigações legais devem identificar a norma aplicável, com fundamento no art. 7º, II. O exercício de direitos em processo judicial, administrativo ou arbitral deve observar o art. 7º, VI, quando pertinente. Eventual legítimo interesse depende de avaliação documentada de finalidade, necessidade e salvaguardas, nos termos dos arts. 7º, IX, e 10. Tratamentos opcionais dependentes de consentimento devem observar o art. 7º, I, com escolha específica e revogável. Essas hipóteses não autorizam indistintamente qualquer uso: cada operação deve ter finalidade e base adequadas; dados sensíveis exigem análise do art. 11. Aceitar os termos não equivale a consentimento genérico (Brasil, 2018).
+
 Cláusula 5 – Localização e permissões do dispositivo
-A busca deve permitir informar região manualmente quando a localização do aparelho não for necessária. O acesso à localização deve ser solicitado no momento de uso e pode ser revogado nas configurações do sistema. O escopo não prevê rastreamento contínuo em segundo plano. Câmera, imagens ou arquivos devem ser acessados somente para a finalidade informada e mediante os controles do dispositivo.
+
+A busca deve permitir informar região manualmente quando a localização do aparelho não for necessária. O acesso à localização deve ser solicitado no momento de uso e pode ser revogado nas configurações do sistema. O escopo não prevê rastreamento contínuo em segundo plano. Câmera, imagens ou arquivos devem ser acessados somente para a finalidade informada e mediante os controles do dispositivo. O escopo não inclui ferramenta de gravação de áudio ou vídeo da viagem; permissões para documentos ou imagens não constituem autorização genérica para gravar ou divulgar outros participantes.
+
 Cláusula 6 – Acesso às informações da viagem
+
 Região aproximada e dados essenciais da oferta apoiam a busca. Ponto exato e contato ficam restritos ao motorista e aos passageiros aceitos. CNH e arquivos de verificação não integram o perfil público. Acesso administrativo deve ser limitado por função e necessidade de análise.
+
 Cláusula 7 – Compartilhamento e serviços externos
-Informações podem ser compartilhadas com os participantes autorizados de uma carona e, quando contratados e integrados, com prestadores necessários a autenticação, mapas, mensagens, hospedagem ou pagamentos. A identificação dos prestadores, os dados enviados e a eventual transferência internacional devem ser informados na versão operacional da política. Não há autorização para divulgação indiscriminada de dados.
+
+As informações necessárias à carona podem ser disponibilizadas aos participantes autorizados conforme a etapa. A aplicação utiliza Firebase Authentication e Cloud Firestore, e o painel acessa os registros necessários às funções administrativas. O QR da CNH é conferido manualmente no Vio. As consultas veiculares por canais oficiais compõem um procedimento manual proposto. A versão acadêmica usa o Mercado Pago em ambiente de teste, com valores fictícios. Antes da operação, a política deve identificar os prestadores efetivamente usados, os dados compartilhados, as finalidades e as condições aplicáveis.
+
 Cláusula 8 – Armazenamento e segurança
-A versão Android examinada armazena dados localmente com Room e SQLite e utiliza preferências para sessão e recuperação simulada. A versão integrada deverá proteger tráfego, credenciais, documentos e backups, com controles de acesso e registros proporcionais. A adoção de controles não permite afirmar segurança absoluta. A implementação atual precisa de revisão antes de uso com dados reais em operação compartilhada.
+
+A arquitetura combina Cloud Firestore, persistência local no aplicativo e SQLite administrativo. No código integrado, o backend grava o PDF da CNH cifrado com AES-256-GCM, fora da pasta pública. A abertura exige autenticação como titular ou sessão administrativa autorizada, com decifração em memória. A equipe deve manter a chave de cifragem fora do repositório e verificar permissões, configuração do ambiente, exclusão de documentos e restauração de cópias (TCC-CAS, 2026b).
+
 Cláusula 9 – Prazo de conservação
-Os dados devem ser conservados pelo período necessário à finalidade informada, à prestação solicitada e às obrigações legais aplicáveis. O desligamento da conta deve resultar na eliminação ou anonimização do que não necessitar de retenção. A equipe deverá definir e informar prazos por categoria de dado; o histórico de caronas não justifica armazenamento ilimitado de dados pessoais.
+
+Os prazos abaixo descrevem os procedimentos de conservação previstos para o projeto. O Hitchhike conservará os dados pessoais pelo período necessário às finalidades informadas nesta Política, à prestação dos serviços solicitados e ao cumprimento das obrigações legais aplicáveis. A conservação será limitada às informações pertinentes a cada finalidade, observados os princípios da necessidade, da segurança e da transparência previstos na Lei nº 13.709/2018, Lei Geral de Proteção de Dados Pessoais.
+
+Os dados cadastrais e de perfil necessários à utilização da plataforma serão mantidos enquanto a conta permanecer ativa e seu tratamento continuar necessário à prestação do serviço. Após o recebimento de solicitação de encerramento da conta ou de eliminação dos dados, com identificação suficiente do titular, as informações que não possuírem fundamento específico para conservação serão excluídas dos sistemas principais em até 30 dias corridos. Durante esse procedimento, sua utilização ficará limitada às providências necessárias ao atendimento da solicitação e ao encerramento da conta.
+
+Quando forem recebidas cópias de documentos para análise do cadastro do condutor, seu acesso será restrito às pessoas autorizadas. Essas cópias serão eliminadas dos sistemas principais em até 30 dias corridos após a conclusão da análise e de eventual contestação administrativa, ressalvadas as hipóteses de conservação específica previstas nesta cláusula. Enquanto necessário à habilitação do condutor na plataforma, poderá ser mantido um registro mínimo da análise, contendo a data, o resultado e as informações indispensáveis à manutenção dessa condição. Esse registro não autoriza a conservação permanente das cópias nem representa garantia de autenticidade documental.
+
+Os pontos exatos de encontro, os dados de contato compartilhados para a viagem e o conteúdo das comunicações vinculadas à participação serão eliminados ou anonimizados em até 90 dias corridos após a realização ou o cancelamento da carona, podendo ser eliminados antes quando deixarem de ser necessários. A manutenção posterior ficará limitada aos registros indispensáveis ao cumprimento de obrigações legais ou ao exercício regular de direitos, mediante fundamento específico. Informações estatísticas poderão ser conservadas quando submetidas à anonimização efetiva, sem possibilidade razoável de associação aos participantes.
+
+Os dados apresentados em denúncias, reclamações e contestações serão mantidos durante o atendimento, a análise e a revisão administrativa da ocorrência. Encerrado o procedimento, os documentos e conteúdos sem fundamento específico para conservação serão eliminados dos sistemas principais em até 30 dias corridos. Enquanto uma medida administrativa permanecer vigente, será conservado somente o registro mínimo necessário à sua aplicação e à possibilidade de revisão, com acesso restrito e sem divulgação em perfis públicos.
+
+Os registros de pagamento de teste e cancelamento são utilizados para conferir as operações e atender eventuais contestações. Em futura operação financeira, os registros de repasse e reembolso serão tratados quando necessários à execução e à conferência dessas operações. Após sua conclusão, serão mantidas apenas as informações necessárias ao cumprimento de obrigações legais ou regulatórias ou ao exercício regular de direitos. Quando aplicável, os livros obrigatórios de escrituração comercial e fiscal e os comprovantes dos respectivos lançamentos serão conservados até a prescrição dos créditos tributários decorrentes das operações, conforme o art. 195, parágrafo único, do Código Tributário Nacional.
+
+Quando aplicável a obrigação prevista no art. 15 da Lei nº 12.965/2014, Marco Civil da Internet, os registros de acesso à aplicação, correspondentes à data e à hora de utilização e ao endereço IP, serão conservados por seis meses contados de cada acesso, sob sigilo e em ambiente controlado e seguro. A preservação por período superior observará as hipóteses e os procedimentos legalmente previstos. Esse prazo não será aplicado automaticamente aos demais dados da conta ou ao conteúdo das comunicações.
+
+A conservação excepcional deverá identificar os dados abrangidos, a finalidade, o fundamento jurídico e o prazo ou evento que determinará seu término. A existência de obrigação legal, ocorrência ou processo não autoriza a manutenção integral do cadastro ou de todo o histórico do usuário. Encerrada a necessidade que fundamentou a conservação, os dados serão eliminados ou anonimizados.
+
+Os dados excluídos dos sistemas principais poderão permanecer em cópias de segurança até sua substituição no prazo máximo de 90 dias corridos após a exclusão dos sistemas principais, ressalvadas as hipóteses de preservação legalmente fundamentada. Nesse período, não serão utilizados nas atividades cotidianas da plataforma. Caso uma cópia seja restaurada, as exclusões anteriormente solicitadas serão reaplicadas antes do retorno dos dados ao uso operacional.
+
+O titular poderá solicitar informações sobre a conservação e a eliminação de seus dados pelo canal de atendimento indicado nesta Política. Quando houver necessidade de manter informações após o encerramento da conta, o Hitchhike informará, ressalvadas as restrições legais, as categorias conservadas, sua finalidade, o fundamento e o prazo ou critério para eliminação. Os prazos operacionais desta cláusula não afastam obrigações de atendimento em prazo inferior previstas na legislação.
+
 Cláusula 10 – Direitos e procedimento de atendimento
-O titular pode solicitar confirmação e acesso, correção, informações sobre compartilhamento e outros direitos aplicáveis, inclusive eliminação e revogação de consentimento nas hipóteses legais. O pedido pode ser enviado ao canal do projeto, com identificação da conta e descrição da solicitação. A equipe deve evitar pedir documentos além do necessário, registrar a demanda e responder nos prazos legais, explicando retenções ou impedimentos fundamentados.
-Cláusula 11 – Revisão de decisões e menores de idade
-O usuário pode pedir esclarecimento e revisão de decisão automatizada que afete seus interesses, quando aplicável. O tratamento de dados de crianças ou adolescentes exige avaliação do melhor interesse e das condições legais pertinentes. O vínculo universitário não autoriza presumir que todos os usuários sejam maiores de idade.
+
+O titular pode solicitar confirmação e acesso, correção, informações sobre compartilhamento e outros direitos aplicáveis, inclusive eliminação e revogação de consentimento nas hipóteses legais. O pedido pode ser enviado ao canal do projeto, com identificação da conta e descrição da solicitação. A equipe deve evitar pedir documentos além do necessário, registrar a demanda e responder nos prazos legais, explicando retenções ou impedimentos fundamentados. O canal específico de privacidade ainda depende de criação e divulgação; o contato atualmente informado é hitchhike.suporte@gmail.com. Pedidos de eliminação devem considerar também autenticação, Firestore, bases locais e cópias de segurança, sem afirmar que a remoção automática já esteja disponível.
+
+Cláusula 11 – Revisão de decisões e restrição etária
+
+O usuário pode pedir esclarecimento e revisão de decisão automatizada que afete seus interesses, quando aplicável. A plataforma é destinada exclusivamente a pessoas com 18 anos completos ou mais e não prevê cadastro de crianças ou adolescentes. E-mail institucional não comprova maioridade. O mecanismo de verificação etária e o procedimento diante de cadastro irregular devem ser definidos, informados e testados, com tratamento proporcional dos dados necessários. A restrição etária é decisão de escopo do projeto e não declaração de que a LGPD proíbe genericamente serviços para menores.
+
 Cláusula 12 – Incidentes e comunicações
+
 Suspeitas de acesso indevido, perda ou exposição de dados devem ser encaminhadas ao suporte. A equipe deve apurar, conter e registrar o incidente e avaliar as comunicações exigidas à autoridade e aos titulares, conforme a legislação e a regulamentação aplicáveis.
+
 Cláusula 13 – Alterações e ciência
+
 Mudanças relevantes de finalidade, prestadores, coleta ou condições de tratamento devem ser informadas de forma acessível. A aplicação deverá apresentar a versão da política e registrar a ciência. Permissões opcionais e consentimentos específicos deverão ser tratados separadamente.

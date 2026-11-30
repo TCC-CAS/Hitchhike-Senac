@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="Conheça o Hitchhike, projeto de caronas universitárias, e acompanhe a disponibilização do aplicativo Android.">
+  <meta name="theme-color" content="#153e35">
+  <title>Hitchhike — Seu próximo caminho começa aqui</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="config.js?v=termos-20261129" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#conteudo">Ir para o conteúdo</a>
+  <header class="header wrap">
+    <a class="brand" href="#" aria-label="Hitchhike, início">hitchhike<span class="brand-mark" aria-hidden="true">↗</span></a>
+    <nav aria-label="Navegação principal"><a href="#projeto">O projeto</a><a href="#instalar">Como instalar</a><a class="nav-cta" href="#download">Aplicativo Android</a></nav>
+  </header>
+  <main id="conteudo">
+    <section class="hero wrap" aria-labelledby="titulo">
+      <div class="hero-copy">
+        <p class="eyebrow"><span></span> CARONAS UNIVERSITÁRIAS</p>
+        <h1 id="titulo">A faculdade é<br>o destino.<br><em>A conexão é<br>o caminho.</em></h1>
+        <p class="intro">O Hitchhike aproxima quem vai para o mesmo lugar. Um projeto feito para conectar a comunidade universitária, uma carona de cada vez.</p>
+        <a class="button lime" href="#download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>Conhecer o aplicativo</a>
+        <p class="hero-note">Desenvolvido como projeto de TCC.</p>
+      </div>
+      <div class="hero-art" aria-label="Ilustração de um trajeto entre casa e universidade">
+        <div class="art-top"><span>CASA, CAMPUS E NOVOS ENCONTROS.</span><span aria-hidden="true">✳</span></div>
+        <svg class="route" viewBox="0 0 520 570" fill="none" aria-hidden="true">
+          <defs><pattern id="grid" width="45" height="45" patternUnits="userSpaceOnUse"><path d="M45 0H0V45" stroke="#a4bea5" stroke-opacity=".24"/></pattern></defs>
+          <rect width="520" height="570" fill="url(#grid)"/>
+          <path d="M-20 160 540 450M-20 450 540 160M160-20 340 590" stroke="#b8cbb1" stroke-width="28"/>
+          <path d="M-20 160 540 450M-20 450 540 160M160-20 340 590" stroke="#f0f2df" stroke-width="20"/>
+          <path d="M115 420V290Q115 255 155 255H350Q393 255 393 210V135" stroke="#153e35" stroke-width="8" stroke-linecap="round" stroke-dasharray="1 19"/>
+          <circle cx="115" cy="420" r="24" fill="#153e35"/><circle cx="115" cy="420" r="8" fill="#d5ef85"/>
+          <path d="M393 86c-21 0-38 17-38 38 0 30 38 58 38 58s38-28 38-58c0-21-17-38-38-38Z" fill="#153e35"/><circle cx="393" cy="124" r="13" fill="#d5ef85"/>
+          <g transform="translate(226 230) rotate(0 30 22)"><rect x="-11" y="-10" width="87" height="58" rx="25" fill="#d5ef85"/><path d="M6 15 14-1h36l10 16M2 30h60M16 8h33" stroke="#153e35" stroke-width="4" stroke-linecap="round"/><circle cx="10" cy="39" r="6" fill="#153e35"/><circle cx="54" cy="39" r="6" fill="#153e35"/></g>
+        </svg>
+        <div class="place home"><span class="place-icon" aria-hidden="true">⌂</span><div><small>PONTO DE PARTIDA</small><strong>Seu bairro</strong></div></div>
+        <div class="place campus"><span class="place-icon" aria-hidden="true">⚑</span><div><small>DESTINO EM COMUM</small><strong>Universidade</strong></div></div>
+        <div class="art-bottom"><strong>Juntos, o caminho<br>faz mais sentido.</strong><span class="seal" aria-hidden="true">hh.</span></div>
+        <span class="illustration-note">Ilustração do projeto</span>
+      </div>
+    </section>
+    <section id="projeto" class="project wrap">
+      <div><p class="eyebrow">FEITO PARA A COMUNIDADE</p><h2>Menos distância.<br>Mais conexão.</h2></div>
+      <div class="project-copy"><p>Entre uma aula e outra, muita gente compartilha o mesmo trajeto. O Hitchhike nasce dessa ideia: aproximar estudantes e tornar as caronas parte da vida universitária.</p><p>Estamos construindo essa experiência como trabalho de conclusão de curso. Esta é a página de distribuição do nosso aplicativo Android.</p></div>
+    </section>
+    <section id="download" class="download-section">
+      <div class="wrap download-grid">
+        <div><p class="eyebrow">LEVE O HITCHHIKE COM VOCÊ</p><h2>Seu próximo caminho<br>começa aqui.</h2><p>Baixe o arquivo APK e instale no seu Android.<br>Confira abaixo a disponibilidade da versão.</p><span class="android-tag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 3 2 3m10-3-2 3M4 12a8 8 0 0 1 16 0H4Z"/><circle cx="8.5" cy="10" r=".6"/><circle cx="15.5" cy="10" r=".6"/><path d="M4 15h16v6H4z"/></svg>Aplicativo para Android</span></div>
+        <div class="download-card"><div class="app-icon" aria-hidden="true">hh<span>.</span></div><div><h3>Hitchhike</h3><p>Caronas universitárias</p></div><span id="release-status" class="release-status">Em preparação</span><p id="release-description" class="release-description">O APK ainda não está disponível nesta página. Volte em breve para baixar a versão do projeto.</p><a id="download-apk" class="button lime download-button" hidden download>Baixar APK</a><button id="unavailable" class="button pending" disabled>Download em breve</button><p id="release-details" class="release-details">Distribuição direta do projeto • Arquivo APK</p><p id="download-feedback" class="feedback" role="status"></p></div>
+      </div>
+    </section>
+    <section id="instalar" class="install wrap"><div class="section-heading"><p class="eyebrow">PASSO A PASSO</p><h2>Do download à primeira abertura.</h2><p>Quando o APK estiver disponível, siga estas orientações no Android.</p></div><ol class="steps"><li><span>01</span><h3>Baixe o APK</h3><p>Acesse esta página pelo celular e toque em “Baixar APK”. Aguarde o arquivo terminar de baixar.</p></li><li><span>02</span><h3>Abra o arquivo</h3><p>Encontre o APK em Downloads. Se o Android solicitar, permita a instalação para o navegador ou gerenciador usado, apenas se você confiar na origem.</p></li><li><span>03</span><h3>Instale e conheça</h3><p>Confirme a instalação e abra o Hitchhike. Depois, você pode desativar a permissão de instalar aplicativos dessa fonte.</p></li></ol><p class="install-note">Os nomes das opções variam conforme o celular. O APK é destinado ao Android; não instala em iPhone. Se o sistema bloquear o arquivo, confirme a origem com a equipe antes de continuar.</p></section>
+    <section class="faq wrap" aria-labelledby="duvidas"><div><p class="eyebrow">ANTES DE BAIXAR</p><h2 id="duvidas">Dúvidas pelo caminho?</h2></div><div class="questions"><details><summary>O aplicativo está na Google Play?</summary><p>Esta página oferece distribuição direta por APK quando uma versão for disponibilizada. Ela não representa uma publicação na Google Play.</p></details><details><summary>Posso instalar no iPhone?</summary><p>Não. Arquivos APK são para Android. Uma eventual versão para iOS precisa de uma distribuição própria.</p></details><details><summary>Por que o download está em preparação?</summary><p>A equipe ainda precisa disponibilizar o arquivo do aplicativo nesta página. O botão de download será liberado quando houver um APK configurado.</p></details><details><summary>Onde encontro a versão mais recente?</summary><p>Volte a esta página e confira os dados exibidos na área de download. Novas versões serão disponibilizadas pela equipe do projeto.</p></details></div></section>
+  </main>
+  <footer class="footer wrap"><a class="brand" href="#">hitchhike<span class="brand-mark" aria-hidden="true">↗</span></a><p>Cada caminho conta.</p><span>Projeto acadêmico · <span id="year">2026</span></span></footer>
+</body>
+</html>
